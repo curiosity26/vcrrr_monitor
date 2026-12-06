@@ -1,0 +1,87 @@
+# Progress Log
+
+Breadcrumb trail of decisions, outcomes, and next steps. Updated as work progresses.
+
+---
+
+## 2025-12-05 — Project Init & Planning
+
+### Decisions Made
+
+| Decision | Choice | Rationale |
+|----------|--------|-----------|
+| Target OS | Linux (Ubuntu VM in Parallels) | Kernel module needed; Mac doesn't have DRM/KMS. VM has virtio-gpu, kernel headers, all dev libs. |
+| Kernel module language | C | Standard for DRM/KMS drivers. All existing virtual display drivers are C. Module is small (~800-1200 lines). Rust kernel support exists but adds friction for no gain here. |
+| Daemon language | Rust | File I/O, error handling, CLI parsing benefit from Rust's type system. gpu-capture already uses Rust. |
+| Frame buffer strategy | shmem-backed GEM (`drm_gem_shmem_create`) | Compositor writes directly into system memory. Capture = memcpy, no GPU readback. Critical for 3.3 GB VM. |
+| Capture trigger | hrtimer at 30 Hz | Guarantees deterministic frame rate regardless of compositor activity. Atomic commit hook as secondary trigger for low-latency cases. |
+| Ring buffer design | 3 slots, single-producer/multi-consumer | Enough depth to absorb reader latency without blocking the capture timer. Lock-free reads via sequence numbers. |
+| Frame output format | Raw RGBA binary (v1) | Simplest to implement and debug. PNG/encode as post-process step. |
+| gpu-capture integration | Loose coupling (Option 1) | vcrrr-daemon writes frames; gpu-capture or a separate encode step reads them. No tight dependency. Evaluate Option 3 (gpu-capture vcrrr backend) later. |
+| Project name | `vcrrr_monitor` | User's choice. |
+
+### Architecture Decisions
+
+- **Separate kernel module and userspace daemon.** Driver captures, daemon writes, encoder runs later. Clean boundaries.
+- **Char device UAPI** (`/dev/vcrrr_monitor`) with ioctl control + blocking read. Standard Linux pattern, easy to consume from any language.
+- **Frame header prepended to pixel data** on read(). 32-byte header with magic, dimensions, sequence number, timestamp. Consumer validates magic and reads accordingly.
+- **Two display modes:** 3840×2160@30 (primary) and 1920×1080@30 (fallback for memory-constrained scenarios).
+
+### Environment Verified
+
+- Ubuntu 26.04.1 LTS, kernel 7.0.0-43-generic, aarch64
+- Kernel headers installed, test module builds and loads ✅
+- virtio-gpu active, card1 with Virtual-1 connector showing 4096x2160 mode ✅
+- GNOME Shell on Wayland ✅
+- ffmpeg 8.0.1, libx264-dev, libdrm-dev, libwayland-dev all installed ✅
+- 3.3 GB RAM, ~9 GB free disk ⚠️ (tight for 4K frame buffers)
+
+### Files Created
+
+- `plans/ARCHITECTURE.md` — Full architectural plan
+- `plans/API.md` — UAPI reference, daemon CLI, Rust library API
+- `README.md` — Project overview
+- `.gitignore` — Build artifacts, recordings, IDE files
+- `driver/Makefile` — Kernel module build
+- `driver/vcrrr_ioctl.h` — UAPI header (ioctl defs, frame header struct)
+- `driver/vcrrr_internal.h` — Internal driver header (device structs, ring buffer, function decls)
+- `driver/vcrrr_monitor_drv.c` — Main DRM driver (modes, plane/connector/encoder/CRTC helpers, platform driver)
+- `driver/vcrrr_capture.c` — Capture subsystem stub (ring buffer + char device placeholders)
+
+### Current State
+
+**Phase 1 (Skeleton DRM Driver): IN PROGRESS**
+
+The driver code is written but **not yet compiled or tested**. Key gaps:
+
+1. ❌ Not built on the VM yet — need to copy files over and run `make`
+2. ❌ No connector/CRTC/encoder/plane instantiation in `vcrrr_probe()` — only mode config funcs and drm_dev_register are wired up
+3. ❌ `vcrrr_fb_create` uses `drm_gem_shmem_create_with_handle` but the signature may not match kernel 7.0 — need to verify
+4. ❌ `drm_gem_fb_create_with_funcs` may not exist or may have different signature
+5. ❌ Char device not registered (no cdev_init, no class_create, no /dev node)
+6. ❌ Capture timer not implemented (stubs only)
+7. ❌ No test that GNOME/Mutter actually sees the new display
+
+**Phase 2-5: NOT STARTED**
+
+### Next Steps (Priority Order)
+
+1. **Copy driver files to VM and compile.** Fix any build errors. This is the fastest way to find API mismatches.
+2. **Wire up connector/CRTC/encoder/plane in probe().** The driver needs actual display objects, not just mode config.
+3. **Verify GNOME sees the display.** `ls /sys/class/drm/`, check `wlr-randr` or GNOME display settings.
+4. **Implement char device registration.** cdev + class + /dev node.
+5. **Implement capture timer + ring buffer.** The core value proposition.
+6. **Write a simple C test program** that opens /dev/vcrrr_monitor, calls GET_INFO, START, and reads a frame.
+
+### Known Risks
+
+- **Mutter may not pick up a second DRM device.** GNOME/Mutter is known to be picky about connector types and may require EDID data. Mitigation: test early, add EDID blob if needed.
+- **Memory pressure.** 3 × 33 MB ring buffer + compositor buffers for extra display on a 3.3 GB VM. May need to start at 1080p.
+- **`drm_gem_shmem_create_with_handle` API drift.** Kernel 7.0 is very new; helper signatures may differ from what's documented. Build will reveal this.
+- **Virtio-GPU interaction.** Our module creates a separate DRM device (card2). Virtio-gpu is card1. Mutter needs to composite across both. Should work but untested.
+
+### Lessons Learned
+
+- The `prlctl exec` interface is finicky — need to pipe commands via stdin to `/bin/sh`. Direct command args don't work reliably.
+- Got into a tool-call loop reading the same file segment repeatedly. Need to batch reads and avoid re-reading unchanged content.
+- Writing large files in one tool call can hit token limits. Split into smaller writes or use `write_file` carefully.
