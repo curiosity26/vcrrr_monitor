@@ -1,0 +1,295 @@
+# VCMonitor — API Reference
+
+## Kernel Module UAPI
+
+### Character Device: `/dev/vcrrr_monitor`
+
+#### Open Flags
+
+| Flag | Effect |
+|------|--------|
+| `O_RDONLY` | Read frames from ring buffer |
+| `O_RDWR`   | Read frames + issue control ioctls |
+
+Multiple readers are supported (each gets an independent read index into the ring).
+
+---
+
+#### Ioctls
+
+##### `VCMIRROR_IOC_GET_INFO` — Query device capabilities
+
+```c
+struct vcrrr_info {
+    __u32 width;            // current framebuffer width
+    __u32 height;           // current framebuffer height
+    __u32 fps;              // capture rate (always 30)
+    __u32 pixel_format;     // DRM fourcc (e.g. DRM_FORMAT_XRGB8888)
+    __u32 ring_slots;       // number of ring buffer slots
+    __u32 frame_size;       // bytes per frame (width * height * 4)
+    __u32 capturing;        // 1 if currently capturing, 0 otherwise
+    __u64 frames_captured;  // total frames captured since START
+    __u32 dropped_frames;   // frames lost due to slow reader
+};
+```
+
+##### `VCMIRROR_IOC_START` — Begin capture
+
+Starts the 30 Hz timer. Frames begin flowing into the ring buffer.
+Returns `0` on success, `-EBUSY` if already capturing.
+
+##### `VCMIRROR_IOC_STOP` — Stop capture
+
+Stops the timer. Remaining frames in the ring are still readable.
+Returns `0` on success, `-EINVAL` if not capturing.
+
+##### `VCMIRROR_IOC_PAUSE` — Pause capture
+
+Stops the timer but retains ring buffer contents. Useful for temporary holds.
+Returns `0` on success, `-EINVAL` if not capturing.
+
+##### `VCMIRROR_IOC_RESUME` — Resume after pause
+
+Restarts the timer. Ring buffer continues from where it left off.
+Returns `0` on success, `-EINVAL` if not paused.
+
+##### `VCMIRROR_IOC_SET_MODE` — Change resolution (optional, v2)
+
+```c
+struct vcrrr_set_mode {
+    __u32 width;
+    __u32 height;
+};
+```
+
+Switches the active mode. Requires a compositor re-commit.
+
+---
+
+#### Read Interface
+
+`read()` returns one frame per call:
+
+```
+[ vcrrr_frame_header (32 bytes) ][ pixel data (width * height * 4 bytes) ]
+```
+
+Blocks if no frame is available. Returns `-EAGAIN` in non-blocking mode.
+Returns `0` (EOF) when the device is stopped and ring is drained.
+
+##### Frame Header
+
+```c
+struct vcrrr_frame_header {
+    __u32 magic;          // 0x56434D52 ("VCMM")
+    __u32 width;          // frame width in pixels
+    __u32 height;         // frame height in pixels
+    __u32 stride;         // bytes per row (may include padding)
+    __u64 seq;            // monotonically increasing sequence number
+    __u64 timestamp_ns;   // kernel timestamp (ktime_get_ns)
+    __u32 pixel_format;   // DRM fourcc code
+    __u32 flags;          // reserved, currently 0
+};
+```
+
+##### Poll Interface
+
+| Event | Meaning |
+|-------|---------|
+| `POLLIN`  | Frame data available to read |
+| `POLLPRI` | New frame arrived (edge-triggered, for level-triggered epoll) |
+| `POLLERR` | Device error (shouldn't happen in normal operation) |
+| `POLLHUP` | Device closed / removed |
+
+---
+
+### DRM/KMS Interface (standard)
+
+The module registers as a standard DRM device. Userspace interacts with it via:
+
+| Ioctl | Purpose |
+|-------|---------|
+| `DRM_IOCTL_MODE_GETCONNECTOR` | Query connector info, modes |
+| `DRM_IOCTL_MODE_GETRESOURCES` | Enumerate CRTCs, planes, connectors |
+| `DRM_IOCTL_MODE_SETCRTC` | Set display mode (legacy) |
+| `DRM_IOCTL_MODE_ATOMIC` | Atomic modeset + page flip |
+| `DRM_IOCTL_MODE_ADDFB2` | Create framebuffer from GEM objects |
+| `DRM_IOCTL_GEM_CLOSE` | Close GEM handle |
+
+These are all provided by the DRM core — our module just implements the callbacks.
+
+---
+
+## Daemon CLI API
+
+### `vcrrr-daemon record`
+
+Start capturing frames to a directory.
+
+```
+vcrrr-daemon record [OPTIONS]
+
+OPTIONS:
+    -o, --output <DIR>       Output directory (default: ./capture_<timestamp>/)
+    -f, --format <FMT>       Frame format: raw|png (default: raw)
+        --fps <N>            Target FPS (default: 30, currently fixed)
+    -q, --quiet              Suppress progress output
+    -v, --verbose            Verbose logging
+
+OUTPUT:
+    Creates directory with frame files:
+        raw:  frame_000001.raw, frame_000002.raw, ...
+        png:  frame_000001.png, frame_000002.png, ...
+    Plus a manifest.json with metadata:
+        { "width": 3840, "height": 2160, "fps": 30,
+          "format": "raw", "frames": 150, "duration_s": 5.0 }
+```
+
+### `vcrrr-daemon pause` / `vcrrr-daemon resume` / `vcrrr-daemon stop`
+
+Control a running recording session via IPC (Unix socket or signal).
+
+```
+vcrrr-daemon pause           # Pause capture, retain buffer
+vcrrr-daemon resume          # Resume capture
+vcrrr-daemon stop            # Stop and finalize (write manifest)
+```
+
+### `vcrrr-daemon encode`
+
+Encode captured frames to video.
+
+```
+vcrrr-daemon encode [OPTIONS]
+
+OPTIONS:
+    -i, --input <DIR>        Input directory with frame files
+    -o, --output <FILE>      Output video file (default: output.mp4)
+        --fps <N>            Frame rate (default: 30)
+        --codec <C>          Codec: h264|h265|av1 (default: h264)
+        --crf <N>            Quality: 0-51, lower=better (default: 23)
+        --preset <P>         x264 preset: ultrafast..placebo (default: medium)
+
+EXAMPLE:
+    vcrrr-daemon encode -i ~/recordings/session1/ -o session1.mp4
+```
+
+### `vcrrr-daemon info`
+
+Query device and session status.
+
+```
+vcrrr-daemon info
+
+OUTPUT:
+    Device: /dev/vcrrr_monitor
+    Resolution: 3840x2160 @ 30fps
+    Format: XRGB8888
+    Ring slots: 3
+    Status: capturing (142 frames, 0 dropped)
+```
+
+---
+
+## Daemon Library API (Rust)
+
+For integration with other Rust code (e.g. gpu-capture):
+
+```rust
+use vcrrr_daemon::{Device, Recorder, RecorderConfig};
+
+// Open the device
+let device = Device::open("/dev/vcrrr_monitor")?;
+
+// Query info
+let info = device.info()?;
+println!("{}x{} @ {}fps", info.width, info.height, info.fps);
+
+// Start recording
+let config = RecorderConfig {
+    output_dir: "/tmp/capture".into(),
+    format: FrameFormat::Raw,
+};
+let mut recorder = Recorder::new(device, config)?;
+recorder.start()?;
+
+// Read frames manually (if not using the built-in recorder)
+let frame = recorder.read_frame()?;
+println!("Frame {}: {}x{} @ {:?}", frame.seq, frame.width, frame.height, frame.timestamp);
+
+// Stop
+recorder.stop()?;
+```
+
+---
+
+## Frame Data Layout
+
+### Raw Format (default)
+
+Each frame file contains exactly `width * height * 4` bytes:
+
+```
+Row 0: [R0 G0 B0 X0] [R1 G1 B1 X1] ... [R(w-1) G(w-1) B(w-1) X(w-1)]
+Row 1: ...
+...
+Row (h-1): ...
+```
+
+- Byte order: RGBA (little-endian u32, so R is lowest byte)
+- No padding between rows (stride == width * 4)
+- Alpha channel is typically 0xFF but not guaranteed
+
+### PNG Format
+
+Standard PNG with RGBA color type. Larger files but human-inspectable.
+Useful for debugging and frame-by-frame review.
+
+---
+
+## Error Codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success |
+| `-EINVAL` | Invalid argument (bad ioctl, wrong state) |
+| `-EBUSY` | Device already in use / already capturing |
+| `-ENODEV` | Device removed |
+| `-ENOMEM` | Out of memory (ring buffer allocation) |
+| `-EAGAIN` | No frame available (non-blocking read) |
+| `-EIO` | I/O error reading device |
+
+---
+
+## Signals (Daemon)
+
+| Signal | Action |
+|--------|--------|
+| `SIGUSR1` | Pause recording |
+| `SIGUSR2` | Resume recording |
+| `SIGTERM` | Stop and finalize |
+| `SIGINT`  | Stop and finalize (same as SIGTERM) |
+| `SIGHUP`  | Reload configuration (future) |
+
+---
+
+## Manifest File Format
+
+Written to `manifest.json` when recording stops:
+
+```json
+{
+    "version": 1,
+    "device": "/dev/vcrrr_monitor",
+    "width": 3840,
+    "height": 2160,
+    "fps": 30,
+    "pixel_format": "XRGB8888",
+    "frame_format": "raw",
+    "total_frames": 150,
+    "duration_seconds": 5.0,
+    "dropped_frames": 0,
+    "started_at": "2025-12-05T22:30:00Z",
+    "stopped_at": "2025-12-05T22:30:05Z"
+}
+```

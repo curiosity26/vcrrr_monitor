@@ -1,0 +1,28 @@
+# Kernel module build artifacts
+*.o
+*.ko
+*.mod
+*.mod.c
+*.symvers
+.modules*
+.module-common.o
+.tmp_versions/
+
+# Rust
+daemon/target/
+**/*.rs.bk
+
+# Recordings (don't commit frames)
+recordings/
+*.raw
+*.mp4
+
+# Editor
+*.swp
+*.swo
+*~
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
