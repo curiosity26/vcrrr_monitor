@@ -10,9 +10,11 @@
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/platform_device.h>
-#include <linux/dma-buf.h>
+#include <linux/slab.h>
 
 #include <drm/drm_drv.h>
+#include <drm/drm_modes.h>
+#include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_device.h>
 #include <drm/drm_file.h>
 #include <drm/drm_framebuffer.h>
@@ -26,7 +28,7 @@
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
-#include <drm/drm_fb_helper.h>
+#include <drm/drm_probe_helper.h>
 
 #include "vcrrr_internal.h"
 #include "vcrrr_ioctl.h"
@@ -54,7 +56,7 @@ static const struct drm_display_mode vcrrr_modes[] = {
 		.vsync_start = 2163,
 		.vsync_end = 2168,
 		.vtotal = 2222,
-		.flags = DRM_MODE_FLAG_PIC_HSYNC | DRM_MODE_FLAG_NHSYNC,
+		.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC,
 	},
 	{
 		.name = "1920x1080",
@@ -68,67 +70,52 @@ static const struct drm_display_mode vcrrr_modes[] = {
 		.vsync_start = 1083,
 		.vsync_end = 1088,
 		.vtotal = 1123,
-		.flags = DRM_MODE_FLAG_PIC_HSYNC | DRM_MODE_FLAG_NHSYNC,
+		.flags = DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC,
 	},
 };
 
 #define VCMIRROR_NUM_MODES  ARRAY_SIZE(vcrrr_modes)
 
 /* ---------------------------------------------------------------------------
- * Plane helpers
+ * Framebuffer helpers
  * --------------------------------------------------------------------------- */
 
-static const struct drm_plane_funcs vcrrr_plane_funcs = {
-	.update_plane = drm_atomic_helper_update_plane,
-	.disable_plane = drm_atomic_helper_disable_plane,
-	.destroy = drm_universal_plane_init,
-	.reset = drm_atomic_helper_plane_reset,
+static const struct drm_framebuffer_funcs vcrrr_fb_funcs = {
+	.destroy = drm_gem_fb_destroy,
 };
 
-static const struct drm_plane_helper_funcs vcrrr_plane_helper_funcs = {
-	.atomic_check = drm_atomic_helper_check_plane_state,
-};
-
-/* ---------------------------------------------------------------------------
- * Framebuffer creation (shmem-backed GEM)
- * --------------------------------------------------------------------------- */
-
-static int vcrrr_fb_create(struct drm_device *dev,
+static struct drm_framebuffer *vcrrr_fb_create(struct drm_device *dev,
 			   struct drm_file *file_priv,
+			   const struct drm_format_info *info,
 			   const struct drm_mode_fb_cmd2 *mode_cmd)
 {
-	struct drm_gem_object *obj;
-	struct drm_framebuffer *fb;
-
-	obj = drm_gem_shmem_create(dev, mode_cmd->width * mode_cmd->height * 4);
-	if (IS_ERR(obj))
-		return PTR_ERR(obj);
-
-	fb = drm_gem_fb_create_with_funcs(dev, file_priv, mode_cmd,
-					  &vcrrr_plane_helper_funcs);
-	if (IS_ERR(fb)) {
-		drm_gem_object_put(obj);
-		return PTR_ERR(fb);
-	}
-
-	fb->obj[0] = obj;
-	return 0;
+	return drm_gem_fb_create_with_funcs(dev, file_priv, info, mode_cmd,
+					   &vcrrr_fb_funcs);
 }
 
 /* ---------------------------------------------------------------------------
  * Mode config
  * --------------------------------------------------------------------------- */
 
-static int vcrrr_atomic_check(struct drm_device *dev,
-			      struct drm_atomic_state *state)
-{
-	return drm_atomic_helper_check(dev, state);
-}
-
 static const struct drm_mode_config_funcs vcrrr_mode_config_funcs = {
 	.fb_create = vcrrr_fb_create,
-	.atomic_check = vcrrr_atomic_check,
+	.atomic_check = drm_atomic_helper_check,
 	.atomic_commit = drm_atomic_helper_commit,
+};
+
+/* ---------------------------------------------------------------------------
+ * Plane helpers
+ * --------------------------------------------------------------------------- */
+
+static const struct drm_plane_helper_funcs vcrrr_plane_helper_funcs = {
+	.prepare_fb = drm_gem_plane_helper_prepare_fb,
+};
+
+static const struct drm_plane_funcs vcrrr_plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.destroy = drm_plane_cleanup,
+	.reset = drm_atomic_helper_plane_reset,
 };
 
 /* ---------------------------------------------------------------------------
@@ -140,19 +127,19 @@ static int vcrrr_connector_get_modes(struct drm_connector *connector)
 	int i;
 
 	for (i = 0; i < VCMIRROR_NUM_MODES; i++)
-		drm_mode_probed_add(connector, (drm_display_mode *)&vcrrr_modes[i]);
+		drm_mode_probed_add(connector, (struct drm_display_mode *)&vcrrr_modes[i]);
 
 	return VCMIRROR_NUM_MODES;
 }
+
+static const struct drm_connector_helper_funcs vcrrr_connector_helper_funcs = {
+	.get_modes = vcrrr_connector_get_modes,
+};
 
 static const struct drm_connector_funcs vcrrr_connector_funcs = {
 	.fill_modes = drm_helper_probe_single_connector_modes,
 	.reset = drm_atomic_helper_connector_reset,
 	.destroy = drm_connector_cleanup,
-};
-
-static const struct drm_connector_helper_funcs vcrrr_connector_helper_funcs = {
-	.get_modes = vcrrr_connector_get_modes,
 };
 
 /* ---------------------------------------------------------------------------
@@ -167,6 +154,10 @@ static const struct drm_encoder_funcs vcrrr_encoder_funcs = {
  * CRTC helpers
  * --------------------------------------------------------------------------- */
 
+static const struct drm_crtc_helper_funcs vcrrr_crtc_helper_funcs = {
+	/* Empty — atomic helpers handle everything */
+};
+
 static const struct drm_crtc_funcs vcrrr_crtc_funcs = {
 	.reset = drm_atomic_helper_crtc_reset,
 	.destroy = drm_crtc_cleanup,
@@ -174,27 +165,18 @@ static const struct drm_crtc_funcs vcrrr_crtc_funcs = {
 	.page_flip = drm_atomic_helper_page_flip,
 };
 
-static const struct drm_crtc_helper_funcs vcrrr_crtc_helper_funcs = {
-	.atomic_check = drm_atomic_helper_check_crtc_state,
-};
-
 /* ---------------------------------------------------------------------------
  * DRM driver definition
  * --------------------------------------------------------------------------- */
 
 static const struct drm_driver vcrrr_drm_driver = {
-	.driver_features = DRIVER_MODE_SET | DRIVER_GEM | DRIVER_ATOMIC,
-	.gem_create_object = drm_gem_shmem_create,
-	.dumb_create = drm_gem_shmem_dumb_create,
-
-	.ioctls = NULL,  /* use default DRM ioctls */
-	.fops = NULL,    /* set below after char device is registered */
+	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
 
 	.name = DRIVER_NAME,
 	.desc = DRIVER_DESC,
-	.date = "20251205",
 	.major = 0,
 	.minor = 1,
+	.patchlevel = 0,
 };
 
 /* ---------------------------------------------------------------------------
@@ -209,7 +191,8 @@ static int vcrrr_probe(struct platform_device *pdev)
 
 	pr_info(DRIVER_NAME ": probing\n");
 
-	vcrrr = kzalloc(sizeof(*vcrrr), GFP_KERNEL);
+	/* Allocate our device wrapper */
+	vcrrr = devm_kzalloc(&pdev->dev, sizeof(*vcrrr), GFP_KERNEL);
 	if (!vcrrr)
 		return -ENOMEM;
 
@@ -219,15 +202,16 @@ static int vcrrr_probe(struct platform_device *pdev)
 	vcrrr->capture_period = ns_to_ktime(NSEC_PER_SEC / VCMIRROR_FPS);
 	mutex_init(&vcrrr->lock);
 
-	/* Allocate DRM device */
-	drm = &vcrrr->drm;
-	ret = drm_dev_alloc(&vcrrr_drm_driver, &pdev->dev);
-	if (ret) {
+	/* Allocate DRM device — returns a pointer to the drm_device */
+	drm = drm_dev_alloc(&vcrrr_drm_driver, &pdev->dev);
+	if (IS_ERR(drm)) {
+		ret = PTR_ERR(drm);
 		pr_err(DRIVER_NAME ": drm_dev_alloc failed: %d\n", ret);
-		kfree(vcrrr);
 		return ret;
 	}
 
+	/* Store pointers for later use */
+	vcrrr->drm_ptr = drm;
 	drm->dev_private = vcrrr;
 	vcrrr_dev = vcrrr;
 
@@ -239,7 +223,6 @@ static int vcrrr_probe(struct platform_device *pdev)
 	if (ret) {
 		pr_err(DRIVER_NAME ": drm_dev_register failed: %d\n", ret);
 		drm_dev_put(drm);
-		kfree(vcrrr);
 		return ret;
 	}
 
@@ -248,16 +231,17 @@ static int vcrrr_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int vcrrr_remove(struct platform_device *pdev)
+static void vcrrr_remove(struct platform_device *pdev)
 {
 	struct vcrrr_device *vcrrr = platform_get_drvdata(pdev);
 
-	drm_dev_unregister(&vcrrr->drm);
-	drm_dev_put(&vcrrr->drm);
+	if (vcrrr && vcrrr->drm_ptr) {
+		drm_dev_unregister(vcrrr->drm_ptr);
+		drm_dev_put(vcrrr->drm_ptr);
+	}
+
 	platform_set_drvdata(pdev, NULL);
 	vcrrr_dev = NULL;
-	kfree(vcrrr);
-	return 0;
 }
 
 static const struct of_device_id vcrrr_of_match[] = {

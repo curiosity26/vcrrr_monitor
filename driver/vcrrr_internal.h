@@ -12,6 +12,7 @@
 #include <linux/cdev.h>
 #include <linux/hrtimer.h>
 #include <linux/wait.h>
+#include <linux/poll.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 
@@ -51,7 +52,7 @@ struct vcrrr_ring {
  * struct vcrrr_device — per-device state for the virtual monitor.
  */
 struct vcrrr_device {
-	struct drm_device drm;
+	struct drm_device *drm_ptr;  /* pointer to allocated DRM device */
 	struct mutex lock;           /* protects capture state */
 
 	/* Capture state */
