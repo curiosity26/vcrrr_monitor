@@ -85,3 +85,44 @@ The driver code is written but **not yet compiled or tested**. Key gaps:
 - The `prlctl exec` interface is finicky — need to pipe commands via stdin to `/bin/sh`. Direct command args don't work reliably.
 - Got into a tool-call loop reading the same file segment repeatedly. Need to batch reads and avoid re-reading unchanged content.
 - Writing large files in one tool call can hit token limits. Split into smaller writes or use `write_file` carefully.
+---
+
+## 2025-12-06 — First Successful Build
+
+### What Happened
+
+After many iterations fixing kernel API mismatches, `vcrrr_monitor.ko` now compiles cleanly on kernel 7.0.0-43-generic. The fix was straightforward once identified: C requires `struct drm_display_mode *` in casts even with `-fms-extensions`. The compiler error message ("undeclared") was misleading — it wasn't about the include, it was about the bare type name without `struct`.
+
+### Key Lesson
+
+The c-cpp-guardrails skill's diagnostics reference says: *"Fix the first error, rebuild, and repeat."* I should have applied this sooner instead of investigating include orders and preprocessor output. The first error was the only real one; everything else followed from it or was a red herring.
+
+Also: `prlctl exec` round-trips are expensive. Batch queries into single shell invocations. Don't re-run the same command hoping for different output.
+
+### Current State
+
+**Phase 1 (Skeleton DRM Driver): BUILDING ✅, NOT YET LOADED**
+
+- [x] Kernel module compiles cleanly
+- [x] `vcrrr_monitor.ko` exists on VM at `/tmp/vcrrr_src/`
+- [ ] Module not yet loaded (`insmod`) — need to verify it registers a DRM device
+- [ ] No connector/CRTC/encoder/plane instantiated yet — just mode config funcs + drm_dev_register
+- [ ] Char device not registered (no cdev, no /dev node)
+- [ ] Capture timer not implemented (stubs only)
+
+### Next Steps
+
+1. **Load the module** (`insmod /tmp/vcrrr_src/vcrrr_monitor.ko`) and check `dmesg` for our probe message.
+2. **Verify DRM device appears** in `/sys/class/drm/` (should be card2 or similar).
+3. **Check if GNOME/Mutter sees it** — `ls /sys/class/drm/card2*` or check display settings.
+4. **Wire up connector/CRTC/encoder/plane** in probe() so the driver has actual display objects.
+5. **Register char device** and test ioctl/read from userspace.
+
+### Decisions Log Addendum
+
+| Decision | Choice | Rationale |
+|----------|--------|-----------|
+| `struct` keyword in C casts | Required despite `-fms-extensions` | Kernel 7.0 GCC 15 enforces this even with MS extensions enabled. Bare `drm_display_mode` without `struct` is not recognized as a type in cast context. |
+| Include order | `drm_modes.h` before `drm_connector.h` | Avoids potential circular dependency issues. `drm_connector.h` forward-declares `struct drm_display_mode` but doesn't include the full definition. |
+| DRM device ownership | Pointer (`struct drm_device *drm_ptr`) not embedded | `drm_dev_alloc()` returns a heap-allocated pointer. Embedding would require a different allocation strategy (e.g., `devm_drm_dev_alloc`). Pointer is simpler for now. |
+
