@@ -26,3 +26,5 @@ recordings/
 # IDE
 .idea/
 .vscode/
+# Guardrails build artifacts
+build/
