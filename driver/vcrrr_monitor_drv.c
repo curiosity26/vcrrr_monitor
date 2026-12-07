@@ -29,6 +29,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_vblank.h>
 
 #include "vcrrr_internal.h"
 #include "vcrrr_ioctl.h"
@@ -179,6 +180,111 @@ static const struct drm_driver vcrrr_drm_driver = {
 	.patchlevel = 0,
 };
 
+
+/* ---------------------------------------------------------------------------
+ * Display object initialization helpers
+ * --------------------------------------------------------------------------- */
+
+static const uint32_t vcrrr_plane_formats[] = {
+	DRM_FORMAT_XRGB8888,
+};
+
+static int vcrrr_connector_init(struct drm_device *drm,
+				struct vcrrr_connector **out)
+{
+	struct vcrrr_connector *conn;
+	int ret;
+
+	conn = kzalloc(sizeof(*conn), GFP_KERNEL);
+	if (!conn)
+		return -ENOMEM;
+
+	ret = drmm_connector_init(drm, &conn->connector,
+				  &vcrrr_connector_funcs,
+				  DRM_MODE_CONNECTOR_VIRTUAL, NULL);
+	if (ret) {
+		kfree(conn);
+		return ret;
+	}
+
+	drm_connector_helper_add(&conn->connector,
+				 &vcrrr_connector_helper_funcs);
+
+	conn->connector.status = connector_status_connected;
+	*out = conn;
+	return 0;
+}
+
+static int vcrrr_encoder_init(struct drm_device *drm,
+			      struct drm_encoder **out)
+{
+	struct drm_encoder *enc;
+	int ret;
+
+	enc = kzalloc(sizeof(*enc), GFP_KERNEL);
+	if (!enc)
+		return -ENOMEM;
+
+	ret = drmm_encoder_init(drm, enc, &vcrrr_encoder_funcs,
+				DRM_MODE_ENCODER_VIRTUAL, "vcrrr-enc");
+	if (ret) {
+		kfree(enc);
+		return ret;
+	}
+
+	*out = enc;
+	return 0;
+}
+
+static int vcrrr_crtc_init(struct drm_device *drm, struct drm_crtc **out)
+{
+	struct drm_crtc *crtc;
+	int ret;
+
+	crtc = kzalloc(sizeof(*crtc), GFP_KERNEL);
+	if (!crtc)
+		return -ENOMEM;
+
+	ret = drmm_crtc_init_with_planes(drm, crtc, NULL, NULL,
+					  &vcrrr_crtc_funcs, "vcrrr-crtc");
+	if (ret) {
+		kfree(crtc);
+		return ret;
+	}
+
+	drm_crtc_helper_add(crtc, &vcrrr_crtc_helper_funcs);
+	*out = crtc;
+	return 0;
+}
+
+static int vcrrr_plane_init(struct drm_device *drm,
+			    struct drm_plane **out)
+{
+	struct drm_plane *plane;
+	int ret;
+
+	plane = kzalloc(sizeof(*plane), GFP_KERNEL);
+	if (!plane)
+		return -ENOMEM;
+
+	ret = drm_universal_plane_init(drm, plane,
+				       ~0u, /* all CRTCs */
+				       &vcrrr_plane_funcs,
+				       vcrrr_plane_formats,
+				       ARRAY_SIZE(vcrrr_plane_formats),
+				       NULL, /* linear modifier only */
+				       DRM_PLANE_TYPE_PRIMARY,
+				       "vcrrr-plane");
+	if (ret) {
+		kfree(plane);
+		return ret;
+	}
+
+	drm_plane_helper_add(plane, &vcrrr_plane_helper_funcs);
+	*out = plane;
+	return 0;
+}
+
 /* ---------------------------------------------------------------------------
  * Platform driver
  * --------------------------------------------------------------------------- */
@@ -187,6 +293,10 @@ static int vcrrr_probe(struct platform_device *pdev)
 {
 	struct vcrrr_device *vcrrr;
 	struct drm_device *drm;
+	struct vcrrr_connector *conn;
+	struct drm_encoder *enc;
+	struct drm_crtc *crtc;
+	struct drm_plane *plane;
 	int ret;
 
 	pr_info(DRIVER_NAME ": probing\n");
@@ -215,20 +325,79 @@ static int vcrrr_probe(struct platform_device *pdev)
 	drm->dev_private = vcrrr;
 	vcrrr_dev = vcrrr;
 
-	/* Initialize mode config */
+	/* Initialize mode config (must call init before setting funcs) */
+	pr_info(DRIVER_NAME ": step 1 - drmm_mode_config_init\n");
+	drmm_mode_config_init(drm);
 	drm->mode_config.funcs = &vcrrr_mode_config_funcs;
 
+	/* Set mode config dimensions */
+	drm->mode_config.min_width = 64;
+	drm->mode_config.min_height = 64;
+	drm->mode_config.max_width = 7680;
+	drm->mode_config.max_height = 4320;
+
+	/* Create connector */
+	pr_info(DRIVER_NAME ": step 2 - connector init\n");
+	ret = vcrrr_connector_init(drm, &conn);
+	if (ret) {
+		pr_err(DRIVER_NAME ": connector init failed: %d\n", ret);
+		goto err_cleanup;
+	}
+
+	/* Create encoder */
+	pr_info(DRIVER_NAME ": step 3 - encoder init\n");
+	ret = vcrrr_encoder_init(drm, &enc);
+	if (ret) {
+		pr_err(DRIVER_NAME ": encoder init failed: %d\n", ret);
+		goto err_cleanup;
+	}
+
+	/* Create CRTC */
+	pr_info(DRIVER_NAME ": step 4 - crtc init\n");
+	ret = vcrrr_crtc_init(drm, &crtc);
+	if (ret) {
+		pr_err(DRIVER_NAME ": crtc init failed: %d\n", ret);
+		goto err_cleanup;
+	}
+
+	/* Create primary plane */
+	pr_info(DRIVER_NAME ": step 5 - plane init\n");
+	ret = vcrrr_plane_init(drm, &plane);
+	if (ret) {
+		pr_err(DRIVER_NAME ": plane init failed: %d\n", ret);
+		goto err_cleanup;
+	}
+
+	/* Link connector -> encoder */
+	pr_info(DRIVER_NAME ": step 6 - attach encoder\n");
+	drm_connector_attach_encoder(&conn->connector, enc);
+
+	/* Initialize vblank */
+	pr_info(DRIVER_NAME ": step 7 - vblank init\n");
+	ret = drm_vblank_init(drm, 1);
+	if (ret) {
+		pr_err(DRIVER_NAME ": vblank init failed: %d\n", ret);
+		goto err_cleanup;
+	}
+
 	/* Register DRM device */
+	pr_info(DRIVER_NAME ": step 8 - drm_dev_register\n");
 	ret = drm_dev_register(drm, 0);
 	if (ret) {
 		pr_err(DRIVER_NAME ": drm_dev_register failed: %d\n", ret);
-		drm_dev_put(drm);
-		return ret;
+		goto err_cleanup;
 	}
+
+	pr_info(DRIVER_NAME ": step 9 - registered successfully\n");
 
 	platform_set_drvdata(pdev, vcrrr);
 	pr_info(DRIVER_NAME ": probe complete\n");
 	return 0;
+
+err_cleanup:
+	drm_mode_config_cleanup(drm);
+	drm_dev_put(drm);
+	return ret;
 }
 
 static void vcrrr_remove(struct platform_device *pdev)
@@ -267,7 +436,43 @@ static struct platform_driver vcrrr_platform_driver = {
 	},
 };
 
-module_platform_driver(vcrrr_platform_driver);
+/* Static platform device so probe() gets called on module load */
+static struct platform_device *vcrrr_pdev;
+
+static int __init vcrrr_init(void)
+{
+	int ret;
+
+	/* Register the platform driver first */
+	ret = platform_driver_register(&vcrrr_platform_driver);
+	if (ret) {
+		pr_err(DRIVER_NAME ": platform_driver_register failed: %d\n", ret);
+		return ret;
+	}
+
+	/* Create a platform device to trigger probe */
+	vcrrr_pdev = platform_device_register_simple(DRIVER_NAME, -1, NULL, 0);
+	if (IS_ERR(vcrrr_pdev)) {
+		ret = PTR_ERR(vcrrr_pdev);
+		pr_err(DRIVER_NAME ": platform_device_register_simple failed: %d\n", ret);
+		platform_driver_unregister(&vcrrr_platform_driver);
+		return ret;
+	}
+
+	pr_info(DRIVER_NAME ": module loaded\n");
+	return 0;
+}
+
+static void __exit vcrrr_exit(void)
+{
+	if (vcrrr_pdev)
+		platform_device_unregister(vcrrr_pdev);
+	platform_driver_unregister(&vcrrr_platform_driver);
+	pr_info(DRIVER_NAME ": module unloaded\n");
+}
+
+module_init(vcrrr_init);
+module_exit(vcrrr_exit);
 
 MODULE_AUTHOR("Alex Boyce");
 MODULE_DESCRIPTION(DRIVER_DESC);

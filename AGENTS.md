@@ -1,0 +1,70 @@
+# VCMonitor Project Conventions
+
+## Project Overview
+Virtual monitor kernel driver + userspace capture pipeline for Linux.
+Creates a virtual 4K@30fps DRM display and captures framebuffer data via character device.
+
+## Code Style
+- Kernel module: C (kernel 7.0.0+, aarch64, GCC 15.2)
+- Daemon: Rust (future phase)
+- Follow kernel coding style (tabs for indentation, 80-col preferred but not strict)
+- Use `pr_info`/`pr_err` with DRIVER_NAME prefix for logging
+- Single `goto err_cleanup` exit pattern in probe functions
+
+## Build & Test
+- **VM access:** `prlctl exec "Ubuntu 24.04.3 ARM64" /bin/sh` (pipe commands via stdin)
+- **File transfer:** `cat file | timeout 15 prlctl exec "Ubuntu 24.04.3 ARM64" /bin/sh -c 'cat > /path'`
+- **Build:** `cd /tmp/vcrrr_src && make KDIR=/lib/modules/$(uname -r)/build`
+- **Load:** `rmmod vcrrr_monitor 2>/dev/null; insmod /tmp/vcrrr_src/vcrrr_monitor.ko`
+- **Check:** `dmesg | grep vcrrr; ls /sys/class/drm/`
+- Kernel headers at `/usr/src/linux-headers-7.0.0-43-generic/`
+- Module source synced to VM at `/tmp/vcrrr_src/`
+
+## Architecture Decisions
+- **Kernel module language:** C (standard for DRM/KMS, all existing virtual display drivers are C)
+- **Daemon language:** Rust (file I/O, error handling benefit from type system)
+- **Framebuffer strategy:** shmem-backed GEM (`drm_gem_shmem_create`) — CPU-accessible, no GPU readback
+- **Capture trigger:** hrtimer at 30 Hz (deterministic frame rate)
+- **Ring buffer:** 3 slots, single-producer/multi-consumer, lock-free reads
+- **Char device UAPI:** `/dev/vcrrr_monitor` with ioctl control + blocking read
+- **gpu-capture integration:** Loose coupling (daemon writes frames, gpu-capture encodes separately)
+
+## Known Gotchas
+- `prlctl exec` round-trips are expensive — batch queries into single shell invocations
+- `prlctl exec` doesn't handle binary well — use `cat | sh -c 'cat > file'` for file transfer
+- Don't re-run the same command hoping for different output; check prerequisites first
+- `dmesg -C` clears the buffer — useful for isolating new module output
+- insmod may hang if DRM objects are incomplete — add debug prints between steps
+- `drm_mode_config_init` must be called before setting `.funcs` (use `drmm_mode_config_init`)
+- In C casts, use `struct drm_display_mode *` not bare `drm_display_mode *` (despite `-fms-extensions`)
+- Platform driver needs a matching platform device to trigger probe — create one in module_init
+
+## File Layout
+```
+driver/              Kernel module (C)
+  Makefile           Build rules
+  vcrrr_ioctl.h      UAPI header (ioctl defs, frame header struct)
+  vcrrr_internal.h   Internal structs and function declarations
+  vcrrr_monitor_drv.c  Main DRM driver + probe/init logic
+  vcrrr_capture.c    Capture subsystem stubs (ring buffer + char device)
+daemon/              Userspace daemon (Rust) — not yet created
+plans/               Architecture, API reference, progress log
+research/            Research notes and debugging references
+tools/               Helper scripts (future)
+```
+
+## Current State (as of last commit)
+- Module compiles cleanly on kernel 7.0.0-43-generic ✅
+- Display objects wired up (connector, encoder, CRTC, plane) ✅
+- Debug prints added between all probe steps ✅
+- Mode config dimensions set (min 64x64, max 7680x4320) ✅
+- `drm_vblank_init(drm, 1)` added ✅
+- **Hanging on insmod** — debug prints not appearing in dmesg, need to investigate why
+
+## Next Steps
+1. Determine why debug prints aren't showing (is the new .ko actually loaded?)
+2. Identify exact hang point in probe()
+3. Get card2 to appear in /sys/class/drm/
+4. Verify GNOME/Mutter sees the virtual display
+5. Wire up char device registration
+6. Implement capture timer + ring buffer
