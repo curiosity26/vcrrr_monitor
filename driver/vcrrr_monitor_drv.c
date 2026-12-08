@@ -327,7 +327,11 @@ static int vcrrr_probe(struct platform_device *pdev)
 
 	/* Initialize mode config (must call init before setting funcs) */
 	pr_info(DRIVER_NAME ": step 1 - drmm_mode_config_init\n");
-	drmm_mode_config_init(drm);
+	ret = drmm_mode_config_init(drm);
+	if (ret) {
+		pr_err(DRIVER_NAME ": drmm_mode_config_init failed: %d\n", ret);
+		goto err_cleanup;
+	}
 	drm->mode_config.funcs = &vcrrr_mode_config_funcs;
 
 	/* Set mode config dimensions */
@@ -395,7 +399,9 @@ static int vcrrr_probe(struct platform_device *pdev)
 	return 0;
 
 err_cleanup:
-	drm_mode_config_cleanup(drm);
+	/* drmm_mode_config_init() registered a managed cleanup; the final
+	 * drm_dev_put() runs it. Calling drm_mode_config_cleanup() here would
+	 * clean up twice. */
 	drm_dev_put(drm);
 	return ret;
 }

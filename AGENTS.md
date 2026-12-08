@@ -19,6 +19,10 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
 - **Check:** `dmesg | grep vcrrr; ls /sys/class/drm/`
 - Kernel headers at `/usr/src/linux-headers-7.0.0-43-generic/`
 - Module source synced to VM at `/tmp/vcrrr_src/`
+- **Guardrails check:** `~/.claude/skills/c-cpp-guardrails/scripts/check.sh` runs
+  `tools/vm-build.sh`, which copies `driver/` into a fresh `/tmp/vcrrr_guardrails/`
+  on the VM and builds with `KCFLAGS=-Werror`. Test and clang-tidy steps SKIP
+  (no automated insmod test yet; no clang-tidy on the VM).
 
 ## Architecture Decisions
 - **Kernel module language:** C (standard for DRM/KMS, all existing virtual display drivers are C)
@@ -47,14 +51,17 @@ driver/              Kernel module (C)
   vcrrr_internal.h   Internal structs and function declarations
   vcrrr_monitor_drv.c  Main DRM driver + probe/init logic
   vcrrr_capture.c    Capture subsystem stubs (ring buffer + char device)
+.agents/             c-cpp-guardrails settings
 daemon/              Userspace daemon (Rust) — not yet created
 plans/               Architecture, API reference, progress log
 research/            Research notes and debugging references
-tools/               Helper scripts (future)
+tools/               Helper scripts (vm-build.sh)
 ```
 
 ## Current State (as of last commit)
-- Module compiles cleanly on kernel 7.0.0-43-generic ✅
+- Module compiles with `-Werror` on kernel 7.0.0-43-generic ✅ (earlier "clean"
+  builds ignored a `warn_unused_result` on `drmm_mode_config_init`, and the
+  guardrails build step in 5ce461f could not fail; both fixed)
 - Display objects wired up (connector, encoder, CRTC, plane) ✅
 - Debug prints added between all probe steps ✅
 - Mode config dimensions set (min 64x64, max 7680x4320) ✅
