@@ -41,3 +41,9 @@ WarningsAsErrors: >
 
 # Report only our own headers, never the kernel's.
 HeaderFilterRegex: '.*/vcrrr_[^/]*\.h$'
+
+CheckOptions:
+  # PTR_ERR() returns plain `long`; `ret = PTR_ERR(x)` into an int is the
+  # standard kernel idiom and errno values always fit. Typedef'd sources
+  # (size_t, ssize_t, u64, s64) are still checked.
+  bugprone-narrowing-conversions.IgnoreConversionFromTypes: 'long'
