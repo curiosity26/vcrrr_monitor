@@ -21,8 +21,10 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
 - Module source synced to VM at `/tmp/vcrrr_src/`
 - **Guardrails check:** `~/.claude/skills/c-cpp-guardrails/scripts/check.sh` runs
   `tools/vm-build.sh`, which copies `driver/` into a fresh `/tmp/vcrrr_guardrails/`
-  on the VM and builds with `KCFLAGS=-Werror`. Test and clang-tidy steps SKIP
-  (no automated insmod test yet; no clang-tidy on the VM).
+  on the VM and builds with `KCFLAGS=-Werror`, then generates a clang-friendly
+  `compile_commands.json` there. `tools/vm-clang-tidy.sh` runs clang-tidy 21
+  (apt, on the VM) against it and maps paths back to `driver/`. The test step
+  SKIPs (no automated insmod test yet).
 
 ## Architecture Decisions
 - **Kernel module language:** C (standard for DRM/KMS, all existing virtual display drivers are C)
@@ -37,6 +39,10 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
 - `prlctl exec` round-trips are expensive — batch queries into single shell invocations
 - `prlctl exec` doesn't handle binary well — use `cat | sh -c 'cat > file'` for file transfer
 - Don't re-run the same command hoping for different output; check prerequisites first
+- `prlctl exec` re-splits `sh -c "<cmd>"` on spaces — send commands on stdin
+- `prlctl exec` intermittently fails with `PrlJob_GetRetCode/GetResult: Invalid
+  argument` and no output; the vm-*.sh tools detect this with a sentinel line
+  and retry, so empty output is never read as success
 - `dmesg -C` clears the buffer — useful for isolating new module output
 - insmod may hang if DRM objects are incomplete — add debug prints between steps
 - `drm_mode_config_init` must be called before setting `.funcs` (use `drmm_mode_config_init`)
@@ -55,7 +61,7 @@ driver/              Kernel module (C)
 daemon/              Userspace daemon (Rust) — not yet created
 plans/               Architecture, API reference, progress log
 research/            Research notes and debugging references
-tools/               Helper scripts (vm-build.sh)
+tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
 ```
 
 ## Current State (as of last commit)
