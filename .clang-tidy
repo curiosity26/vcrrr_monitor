@@ -1,0 +1,43 @@
+# clang-tidy config for the vcrrr_monitor kernel module (C, kbuild).
+# Run by the guardrails check on the VM: tools/vm-clang-tidy.sh.
+#
+# C-only and kernel-aware. The skill's stock config targets C++
+# (cppcoreguidelines, modernize, ...), which doesn't apply here.
+#
+# WarningsAsErrors: checks that indicate real bugs (memory safety, unchecked
+# errors, wrong sizes). Everything else is a warning to review.
+Checks: >
+  -*,
+  clang-analyzer-*,
+  -clang-analyzer-security.insecureAPI.*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-reserved-identifier,
+  -bugprone-casting-through-void,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  linuxkernel-*,
+  cert-err34-c,
+  cert-flp30-c,
+  misc-redundant-expression,
+  misc-misplaced-const,
+  readability-misleading-indentation,
+  readability-suspicious-call-argument
+
+WarningsAsErrors: >
+  clang-analyzer-core.*,
+  clang-analyzer-unix.*,
+  clang-analyzer-deadcode.DeadStores,
+  linuxkernel-must-check-errs,
+  bugprone-sizeof-expression,
+  bugprone-suspicious-memset-usage,
+  bugprone-suspicious-memory-comparison,
+  bugprone-not-null-terminated-result,
+  bugprone-misplaced-pointer-arithmetic-in-alloc,
+  bugprone-misplaced-operator-in-strlen-in-alloc,
+  bugprone-signed-char-misuse,
+  bugprone-infinite-loop,
+  bugprone-suspicious-semicolon,
+  misc-redundant-expression
+
+# Report only our own headers, never the kernel's.
+HeaderFilterRegex: '.*/vcrrr_[^/]*\.h$'

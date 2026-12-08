@@ -23,7 +23,8 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
   `tools/vm-build.sh`, which copies `driver/` into a fresh `/tmp/vcrrr_guardrails/`
   on the VM and builds with `KCFLAGS=-Werror`, then generates a clang-friendly
   `compile_commands.json` there. `tools/vm-clang-tidy.sh` runs clang-tidy 21
-  (apt, on the VM) against it and maps paths back to `driver/`. The test step
+  (apt, on the VM) against it and maps paths back to `driver/`. Checks are in
+  `.clang-tidy` (C/kernel-specific; analyzer core findings fail the check). The test step
   SKIPs (no automated insmod test yet).
 
 ## Architecture Decisions
@@ -51,6 +52,7 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
 
 ## File Layout
 ```
+.clang-tidy          Lint config (C, kernel)
 driver/              Kernel module (C)
   Makefile           Build rules
   vcrrr_ioctl.h      UAPI header (ioctl defs, frame header struct)
