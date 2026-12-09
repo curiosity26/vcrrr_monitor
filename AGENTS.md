@@ -88,7 +88,8 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
 1. Vblank: `drm_vblank_init` is called but the CRTC has no enable/disable_vblank
    or vblank events, so atomic commits will stall waiting on flip_done. Either
    implement an hrtimer-driven vblank (fits the 30 Hz capture timer) or drop
-   drm_vblank_init until then
-3. Verify GNOME/Mutter sees the virtual display (may need a udev seat tag)
+   drm_vblank_init until then. Derive the period from the mode
+   (clock / (htotal * vtotal)), not VCMIRROR_FPS: CVT modes run at 29.98-29.99 Hz
+2. Verify GNOME/Mutter sees the virtual display (may need a udev seat tag)
 3. Wire up char device registration
 4. Implement capture timer + ring buffer
