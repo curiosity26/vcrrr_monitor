@@ -72,6 +72,10 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
   `journalctl _PID=<gnome-shell>`; `unset-environment` afterwards
   (/etc/environment.d and unit drop-ins are not picked up)
 - Never rmmod a build known to be broken: reboot instead
+- ioctl test: copy `tests/vcrrr_ioctl_test.c` and `driver/vcrrr_ioctl.h`
+  to the VM keeping the `tests/` + `driver/` layout, `gcc -Wall -Wextra
+  -Werror -o t tests/vcrrr_ioctl_test.c`, run as root:
+  `./t /sys/class/drm/card0-Virtual-17/status [hold_seconds]`
 - `dmesg -C` clears the buffer — useful for isolating new module output
 - insmod may hang if DRM objects are incomplete — add debug prints between steps
 - `drm_mode_config_init` must be called before setting `.funcs` (use `drmm_mode_config_init`)
@@ -86,7 +90,8 @@ driver/              Kernel module (C)
   vcrrr_ioctl.h      UAPI header (ioctl defs, frame header struct)
   vcrrr_internal.h   Internal structs and function declarations
   vcrrr_monitor_drv.c  Main DRM driver + probe/init logic
-  vcrrr_capture.c    Capture subsystem stubs (ring buffer + char device)
+  vcrrr_capture.c    Char device + ioctls (capture timer/ring still stubs)
+tests/               Userspace tests run on the VM (vcrrr_ioctl_test.c)
 .agents/             c-cpp-guardrails settings
 daemon/              Userspace daemon (Rust) — not yet created
 plans/               Architecture, API reference, progress log
@@ -109,14 +114,18 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
   mode, no warnings
 - Primary plane has atomic_check (no scaling/positioning) and a no-op
   atomic_update (mandatory: the commit helper calls it unchecked)
-- Output polling initialized (no connectors polled), so connector status
-  changes become HOTPLUG=1 uevents ✅
-- GNOME/Mutter: on hot-add it opens card0 but makes no monitor (Mutter
-  limitation, see gotchas). A forced off -> (>3 s) -> on via sysfs `status`
-  gives a monitor at 3840x2160@29.99 that Mutter scans out to ✅
+- `/dev/vcrrr_monitor` (misc device): CONNECT/DISCONNECT plug the virtual
+  monitor in and out; the connector starts disconnected, `.detect` reports
+  the flag, `drm_connector_helper_hpd_irq_event` sends the uevent. The open
+  file that connected owns it; its last close unplugs ✅
+- Capture ioctls (START/STOP/PAUSE/RESUME) are a state machine only; no
+  timer or ring buffer yet. read() returns 0, poll() never readable
+- `tests/vcrrr_ioctl_test.c` passes on the VM, and Mutter (greeter) adds
+  Virtual-17 at 3840x2160@29.99 on CONNECT, removes it on DISCONNECT ✅
 
 ## Next Steps
-1. Decide what plugs the virtual monitor in (driver-controlled connector
-   status starting disconnected, e.g. connect when the daemon attaches)
-2. Wire up char device registration
-3. Implement capture timer + ring buffer (read plane->state->fb)
+1. Implement capture timer + ring buffer (read plane->state->fb), read()
+   and poll()
+2. udev rule for /dev/vcrrr_monitor permissions (daemon user)
+3. Daemon (on demand, D-Bus/socket activated): OpenMonitor -> CONNECT,
+   Start/StopRecording -> START/STOP; exits (and unplugs) when idle

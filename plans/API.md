@@ -11,6 +11,10 @@
 | `O_RDONLY` | Read frames from ring buffer |
 | `O_RDWR`   | Read frames + issue control ioctls |
 
+Control ioctls (everything but `GET_INFO`) fail with `-EBADF` on a read-only
+open. The node is a misc device, mode 0600 root:root until a udev rule grants
+access to the daemon's user.
+
 Multiple readers are supported (each gets an independent read index into the ring).
 
 ---
@@ -28,15 +32,40 @@ struct vcrrr_info {
     __u32 ring_slots;       // number of ring buffer slots
     __u32 frame_size;       // bytes per frame (width * height * 4)
     __u32 capturing;        // 1 if currently capturing, 0 otherwise
+    __u32 connected;        // 1 if the virtual monitor is plugged in
     __u64 frames_captured;  // total frames captured since START
     __u32 dropped_frames;   // frames lost due to slow reader
+    __u32 reserved;         // 0
 };
 ```
+
+No implicit padding: the layout (48 bytes) is the same for 32- and 64-bit
+userspace.
+
+##### `VCMIRROR_IOC_CONNECT` — Plug the virtual monitor in
+
+The DRM connector starts disconnected. CONNECT makes it report connected and
+sends a `HOTPLUG=1` uevent, so the compositor adds the monitor. The open file
+that called it owns the connection, until `DISCONNECT` on that file or the
+file's last close (so a crashed daemon unplugs the monitor).
+Returns `0` (also when this file already owns it), `-EBUSY` if another file
+owns it.
+
+##### `VCMIRROR_IOC_DISCONNECT` — Unplug the virtual monitor
+
+Owner only. Stops any capture, reports the connector disconnected, sends a
+hotplug uevent. Returns `0`, `-ENOTCONN` if not connected, `-EPERM` if another
+file owns the connection.
+
+Keep the monitor connected across recordings: compositors may ignore a
+disconnect that is quickly undone (Mutter debounces for 3 s), and every
+connect/disconnect rearranges the user's desktop.
 
 ##### `VCMIRROR_IOC_START` — Begin capture
 
 Starts the 30 Hz timer. Frames begin flowing into the ring buffer.
-Returns `0` on success, `-EBUSY` if already capturing.
+Returns `0` on success, `-EBUSY` if already capturing, `-ENOTCONN` if the
+monitor is not connected. Any writable open may drive capture.
 
 ##### `VCMIRROR_IOC_STOP` — Stop capture
 
@@ -46,12 +75,14 @@ Returns `0` on success, `-EINVAL` if not capturing.
 ##### `VCMIRROR_IOC_PAUSE` — Pause capture
 
 Stops the timer but retains ring buffer contents. Useful for temporary holds.
-Returns `0` on success, `-EINVAL` if not capturing.
+Returns `0` on success, `-EINVAL` if not capturing or already paused,
+`-ENOTCONN` if not connected.
 
 ##### `VCMIRROR_IOC_RESUME` — Resume after pause
 
 Restarts the timer. Ring buffer continues from where it left off.
-Returns `0` on success, `-EINVAL` if not paused.
+Returns `0` on success, `-EINVAL` if not paused, `-ENOTCONN` if not
+connected.
 
 ##### `VCMIRROR_IOC_SET_MODE` — Change resolution (optional, v2)
 
@@ -253,7 +284,11 @@ Useful for debugging and frame-by-frame review.
 |------|---------|
 | `0` | Success |
 | `-EINVAL` | Invalid argument (bad ioctl, wrong state) |
-| `-EBUSY` | Device already in use / already capturing |
+| `-EBUSY` | Already capturing / another file owns the connection |
+| `-ENOTCONN` | Virtual monitor not connected (CONNECT first) |
+| `-EPERM` | DISCONNECT from a file that does not own the connection |
+| `-EBADF` | Control ioctl on a read-only open |
+| `-ENOTTY` | Unknown ioctl |
 | `-ENODEV` | Device removed |
 | `-ENOMEM` | Out of memory (ring buffer allocation) |
 | `-EAGAIN` | No frame available (non-blocking read) |

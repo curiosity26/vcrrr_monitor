@@ -40,9 +40,6 @@
 #define DRIVER_NAME  "vcrrr_monitor"
 #define DRIVER_DESC  "Virtual 4K Monitor with Frame Capture"
 
-/* Global device pointer — used by capture subsystem */
-struct vcrrr_device *vcrrr_dev;
-
 /* ---------------------------------------------------------------------------
  * Display modes
  * --------------------------------------------------------------------------- */
@@ -168,7 +165,31 @@ static const struct drm_connector_helper_funcs vcrrr_connector_helper_funcs = {
 	.get_modes = vcrrr_connector_get_modes,
 };
 
+/*
+ * The virtual monitor is plugged in while a char-device client holds a
+ * CONNECT (see vcrrr_capture.c). Runs under mode_config.mutex: read the flag
+ * without dev->lock, which the ioctl path takes before mode_config.mutex.
+ */
+static enum drm_connector_status
+vcrrr_connector_detect(struct drm_connector *connector, bool force)
+{
+	struct vcrrr_device *vcrrr = connector->dev->dev_private;
+
+	return READ_ONCE(vcrrr->connected) ? connector_status_connected :
+					     connector_status_disconnected;
+}
+
+/*
+ * Re-detect the connector and, if its status changed, send a HOTPLUG=1
+ * uevent for it. Process context, no modeset locks held.
+ */
+void vcrrr_connector_hotplug(struct vcrrr_device *vcrrr)
+{
+	drm_connector_helper_hpd_irq_event(vcrrr->connector);
+}
+
 static const struct drm_connector_funcs vcrrr_connector_funcs = {
+	.detect = vcrrr_connector_detect,
 	.fill_modes = drm_helper_probe_single_connector_modes,
 	.reset = drm_atomic_helper_connector_reset,
 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
@@ -319,7 +340,13 @@ static int vcrrr_connector_init(struct drm_device *drm,
 	drm_connector_helper_add(&conn->connector,
 				 &vcrrr_connector_helper_funcs);
 
-	conn->connector.status = connector_status_connected;
+	/*
+	 * Starts unplugged (.detect says disconnected until a CONNECT).
+	 * POLL_HPD: status changes are pushed via vcrrr_connector_hotplug(),
+	 * never polled. A compositor only makes a monitor on a real
+	 * disconnected -> connected change after it opened the card.
+	 */
+	conn->connector.polled = DRM_CONNECTOR_POLL_HPD;
 	*out = conn;
 	return 0;
 }
@@ -362,7 +389,6 @@ static int vcrrr_probe(struct platform_device *pdev)
 	/* Store pointers for later use */
 	vcrrr->drm_ptr = drm;
 	drm->dev_private = vcrrr;
-	vcrrr_dev = vcrrr;
 
 	/* Initialize mode config (must call init before setting funcs) */
 	pr_info(DRIVER_NAME ": step 1 - drmm_mode_config_init\n");
@@ -411,6 +437,7 @@ static int vcrrr_probe(struct platform_device *pdev)
 		pr_err(DRIVER_NAME ": connector init failed: %d\n", ret);
 		goto err_cleanup;
 	}
+	vcrrr->connector = &conn->connector;
 
 	pr_info(DRIVER_NAME ": step 6 - attach encoder\n");
 	ret = drm_connector_attach_encoder(&conn->connector, enc);
@@ -430,10 +457,10 @@ static int vcrrr_probe(struct platform_device *pdev)
 	drm_mode_config_reset(drm);
 
 	/*
-	 * No connector has DRM_CONNECTOR_POLL_* flags, so nothing is polled.
-	 * This enables delivery: a status change found by a probe (e.g. a
-	 * write to the connector's sysfs "status") only becomes a HOTPLUG=1
-	 * uevent when poll_enabled is set. Managed: drm_dev_put() cleans up.
+	 * Nothing is polled (the connector is POLL_HPD only). This makes a
+	 * status change found by a probe, e.g. a write to the connector's
+	 * sysfs "status", become a HOTPLUG=1 uevent. Managed: drm_dev_put()
+	 * cleans up.
 	 */
 	drmm_kms_helper_poll_init(drm);
 
@@ -447,6 +474,14 @@ static int vcrrr_probe(struct platform_device *pdev)
 
 	pr_info(DRIVER_NAME ": step 9 - registered successfully\n");
 
+	/* Char device last: a client may CONNECT as soon as it exists. */
+	ret = vcrrr_capture_init(vcrrr);
+	if (ret) {
+		pr_err(DRIVER_NAME ": char device init failed: %d\n", ret);
+		drm_dev_unregister(drm);
+		goto err_cleanup;
+	}
+
 	platform_set_drvdata(pdev, vcrrr);
 	pr_info(DRIVER_NAME ": probe complete\n");
 	return 0;
@@ -454,9 +489,7 @@ static int vcrrr_probe(struct platform_device *pdev)
 err_cleanup:
 	/* drmm_mode_config_init() registered a managed cleanup; the final
 	 * drm_dev_put() runs it. Calling drm_mode_config_cleanup() here would
-	 * clean up twice. vcrrr itself is devm memory, freed when probe fails,
-	 * so drop the global pointer to it. */
-	vcrrr_dev = NULL;
+	 * clean up twice. vcrrr itself is devm memory, freed when probe fails. */
 	drm_dev_put(drm);
 	return ret;
 }
@@ -466,6 +499,10 @@ static void vcrrr_remove(struct platform_device *pdev)
 	struct vcrrr_device *vcrrr = platform_get_drvdata(pdev);
 
 	if (vcrrr && vcrrr->drm_ptr) {
+		/* No open char-device files here: they pin the module, and
+		 * sysfs unbind is disabled. Remove the node before the DRM
+		 * device it reports on. */
+		vcrrr_capture_cleanup(vcrrr);
 		drm_dev_unregister(vcrrr->drm_ptr);
 		/* Disable any output a client enabled before tearing down. */
 		drm_atomic_helper_shutdown(vcrrr->drm_ptr);
@@ -473,7 +510,6 @@ static void vcrrr_remove(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, NULL);
-	vcrrr_dev = NULL;
 }
 
 static const struct of_device_id vcrrr_of_match[] = {
@@ -496,6 +532,8 @@ static struct platform_driver vcrrr_platform_driver = {
 	.driver = {
 		.name = DRIVER_NAME,
 		.of_match_table = vcrrr_of_match,
+		/* An unbind would free vcrrr under open char-device files. */
+		.suppress_bind_attrs = true,
 	},
 };
 

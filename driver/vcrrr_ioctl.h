@@ -47,6 +47,9 @@ struct vcrrr_frame_header {
 
 /**
  * struct vcrrr_info — device information returned by VCMIRROR_IOC_GET_INFO.
+ *
+ * Laid out without implicit padding so it is identical for 32- and 64-bit
+ * userspace and no uninitialized kernel bytes can reach userspace.
  */
 struct vcrrr_info {
 	__u32 width;            /* current framebuffer width */
@@ -56,15 +59,34 @@ struct vcrrr_info {
 	__u32 ring_slots;       /* number of ring buffer slots */
 	__u32 frame_size;       /* bytes per frame (width * height * 4) */
 	__u32 capturing;        /* 1 if currently capturing, 0 otherwise */
+	__u32 connected;        /* 1 if the virtual monitor is plugged in */
 	__u64 frames_captured;  /* total frames captured since START */
 	__u32 dropped_frames;   /* frames lost due to slow reader */
+	__u32 reserved;         /* 0 */
 };
 
-/* Ioctl definitions */
-#define VCMIRROR_IOC_GET_INFO  _IOR(VCMIRROR_IOC_MAGIC, 1, struct vcrrr_info)
-#define VCMIRROR_IOC_START     _IO(VCMIRROR_IOC_MAGIC, 2)
-#define VCMIRROR_IOC_STOP      _IO(VCMIRROR_IOC_MAGIC, 3)
-#define VCMIRROR_IOC_PAUSE     _IO(VCMIRROR_IOC_MAGIC, 4)
-#define VCMIRROR_IOC_RESUME    _IO(VCMIRROR_IOC_MAGIC, 5)
+/*
+ * Ioctl definitions. Everything but GET_INFO needs the device open for
+ * writing (-EBADF otherwise).
+ *
+ * CONNECT plugs the virtual monitor in: the DRM connector reports connected
+ * and a hotplug uevent tells the compositor. The calling open file owns the
+ * connection; it lasts until DISCONNECT on that file or its last close.
+ * CONNECT again on the owning file is a no-op; on another file, -EBUSY.
+ * DISCONNECT (owner only, else -EPERM; -ENOTCONN if not connected) unplugs
+ * it and stops any capture.
+ *
+ * Compositors may ignore a disconnect that is undone quickly (Mutter
+ * debounces for 3 s), so do not cycle CONNECT/DISCONNECT per recording.
+ *
+ * START/PAUSE/RESUME need the monitor connected (-ENOTCONN).
+ */
+#define VCMIRROR_IOC_GET_INFO    _IOR(VCMIRROR_IOC_MAGIC, 1, struct vcrrr_info)
+#define VCMIRROR_IOC_START       _IO(VCMIRROR_IOC_MAGIC, 2)
+#define VCMIRROR_IOC_STOP        _IO(VCMIRROR_IOC_MAGIC, 3)
+#define VCMIRROR_IOC_PAUSE       _IO(VCMIRROR_IOC_MAGIC, 4)
+#define VCMIRROR_IOC_RESUME      _IO(VCMIRROR_IOC_MAGIC, 5)
+#define VCMIRROR_IOC_CONNECT     _IO(VCMIRROR_IOC_MAGIC, 6)
+#define VCMIRROR_IOC_DISCONNECT  _IO(VCMIRROR_IOC_MAGIC, 7)
 
 #endif /* _VCMIRROR_IOCTL_H_ */

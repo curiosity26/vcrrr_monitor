@@ -9,7 +9,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
-#include <linux/cdev.h>
+#include <linux/miscdevice.h>
 #include <linux/hrtimer.h>
 #include <linux/wait.h>
 #include <linux/poll.h>
@@ -53,7 +53,18 @@ struct vcrrr_ring {
  */
 struct vcrrr_device {
 	struct drm_device *drm_ptr;  /* pointer to allocated DRM device */
-	struct mutex lock;           /* protects capture state */
+	struct mutex lock;           /* protects connection + capture state */
+
+	/*
+	 * Connection state. conn_owner is the open file that issued CONNECT
+	 * (NULL when unplugged). connected mirrors it for the connector's
+	 * .detect hook, which runs under mode_config.mutex and so reads it
+	 * locklessly (READ_ONCE) rather than taking lock: the ioctl path takes
+	 * lock first and then mode_config.mutex.
+	 */
+	struct drm_connector *connector;
+	struct file *conn_owner;
+	bool connected;
 
 	/* Capture state */
 	bool capturing;              /* true when timer is running */
@@ -62,10 +73,9 @@ struct vcrrr_device {
 	/* Ring buffer for captured frames */
 	struct vcrrr_ring ring;
 
-	/* Char device */
-	struct cdev cdev;
-	dev_t dev_num;
-	struct class *class;
+	/* Char device: /dev/vcrrr_monitor */
+	struct miscdevice misc;
+	bool misc_registered;
 
 	/* Capture timer */
 	struct hrtimer capture_timer;
@@ -104,26 +114,11 @@ struct vcrrr_plane {
 	struct drm_plane plane;
 };
 
-/* Driver entry points (vcrrr_monitor_drv.c) */
-int vcrrr_driver_init(struct vcrrr_device *dev);
-void vcrrr_driver_cleanup(struct vcrrr_device *dev);
+/* Display side (vcrrr_monitor_drv.c) */
+void vcrrr_connector_hotplug(struct vcrrr_device *dev);
 
-/* Capture subsystem (vcrrr_capture.c) */
+/* Capture subsystem + char device (vcrrr_capture.c) */
 int vcrrr_capture_init(struct vcrrr_device *dev);
 void vcrrr_capture_cleanup(struct vcrrr_device *dev);
-int vcrrr_capture_start(struct vcrrr_device *dev);
-int vcrrr_capture_stop(struct vcrrr_device *dev);
-int vcrrr_capture_pause(struct vcrrr_device *dev);
-int vcrrr_capture_resume(struct vcrrr_device *dev);
-
-/* Char device file ops */
-long vcrrr_capture_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
-ssize_t vcrrr_capture_read(struct file *filp, char __user *buf, size_t count, loff_t *ppos);
-__poll_t vcrrr_capture_poll(struct file *filp, poll_table *wait);
-int vcrrr_capture_open(struct inode *inode, struct file *filp);
-int vcrrr_capture_release(struct inode *inode, struct file *filp);
-
-/* Global device pointer (defined in vcrrr_monitor_drv.c) */
-extern struct vcrrr_device *vcrrr_dev;
 
 #endif /* _VCMIRROR_INTERNAL_H_ */

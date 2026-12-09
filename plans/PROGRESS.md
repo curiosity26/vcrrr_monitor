@@ -126,3 +126,29 @@ Also: `prlctl exec` round-trips are expensive. Batch queries into single shell i
 | Include order | `drm_modes.h` before `drm_connector.h` | Avoids potential circular dependency issues. `drm_connector.h` forward-declares `struct drm_display_mode` but doesn't include the full definition. |
 | DRM device ownership | Pointer (`struct drm_device *drm_ptr`) not embedded | `drm_dev_alloc()` returns a heap-allocated pointer. Embedding would require a different allocation strategy (e.g., `devm_drm_dev_alloc`). Pointer is simpler for now. |
 
+---
+
+## 2026-12-09 — Display path working; char device and connect/disconnect
+
+### What Happened
+
+- Driver loads cleanly on 7.0.0-44 with managed DRM objects, CVT 30 Hz
+  modes, hrtimer vblank (page flips measured 29.92–30.02 Hz) and a primary
+  plane with atomic_check/atomic_update (a missing atomic_update oopsed the
+  first modeset).
+- Mutter 50.1 never makes a monitor for a connector that is already
+  connected when a card is hot-added; it needs a disconnected -> connected
+  transition after it opened the card (and debounces disconnects for 3 s).
+- So the connector now starts disconnected and `/dev/vcrrr_monitor`
+  CONNECT/DISCONNECT plug it in and out. Verified: Mutter adds Virtual-17 at
+  3840x2160@29.99 on CONNECT and scans out to it, removes it on DISCONNECT.
+
+### Decisions Log Addendum
+
+| Decision | Choice | Rationale |
+|----------|--------|-----------|
+| Who plugs the monitor in | CONNECT ioctl, owned by the open file; last close unplugs | Hot-added cards need a real connect transition for Mutter; tying it to a file makes a crashed daemon unplug the monitor. |
+| Connect vs record | Separate ioctls | Monitor must exist before recording (user arranges windows); per-recording connect would hit Mutter's 3 s debounce and reshuffle the desktop. |
+| Daemon lifetime | On demand (D-Bus/socket activation) | Available to apps without running, or showing a monitor, when idle. |
+| Char device | misc device, `/dev/vcrrr_monitor` | No major/class bookkeeping; `.owner` pins the module while open; sysfs unbind disabled. |
+
