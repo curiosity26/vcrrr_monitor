@@ -55,7 +55,22 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
   stdin open (`sleep 14 | timeout -s INT 12 modetest ... -v`): with
   /dev/null it sees EOF and exits before printing any `freq:` line
 - rmmod returns EBUSY while gnome-shell/logind hold card0 open (refcnt > 0):
-  that is not a driver fault. Unloading needs the session stopped or a reboot
+  that is not a driver fault. Unloading needs the session stopped or a reboot.
+  With only the login screen up (no user session): `systemctl stop gdm`,
+  rmmod/insmod, `systemctl start gdm`
+- Mutter (50.1) never makes a monitor for a connector that is already
+  connected when a card is hot-added: the device-add path reads connectors
+  but does not reload the monitor manager, and later HOTPLUG events see no
+  change. It needs a real disconnected -> connected transition after the
+  card is open, more than 3 s apart (Mutter debounces disconnects for
+  CONNECTION_CHANGE_TIMEOUT = 3 s). Manual plug: `echo off >
+  /sys/class/drm/card0-Virtual-17/status`, wait > 3 s, `echo on > ...`
+  (`detect` returns to normal). A Mutter started after insmod (boot,
+  VT resume) reads everything and is fine
+- Mutter debug logs for the greeter: `systemctl --machine=gdm-greeter@.host
+  --user set-environment MUTTER_DEBUG=kms,backend`, restart gdm, read
+  `journalctl _PID=<gnome-shell>`; `unset-environment` afterwards
+  (/etc/environment.d and unit drop-ins are not picked up)
 - Never rmmod a build known to be broken: reboot instead
 - `dmesg -C` clears the buffer — useful for isolating new module output
 - insmod may hang if DRM objects are incomplete — add debug prints between steps
@@ -94,10 +109,14 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
   mode, no warnings
 - Primary plane has atomic_check (no scaling/positioning) and a no-op
   atomic_update (mandatory: the commit helper calls it unchecked)
-- GNOME/Mutter opens card0 ("Added device ... using atomic mode setting") but
-  creates no monitor for the connector (absent from `gdctl show`)
+- Output polling initialized (no connectors polled), so connector status
+  changes become HOTPLUG=1 uevents ✅
+- GNOME/Mutter: on hot-add it opens card0 but makes no monitor (Mutter
+  limitation, see gotchas). A forced off -> (>3 s) -> on via sysfs `status`
+  gives a monitor at 3840x2160@29.99 that Mutter scans out to ✅
 
 ## Next Steps
-1. Find why Mutter adds the GPU but no monitor for Virtual-17
+1. Decide what plugs the virtual monitor in (driver-controlled connector
+   status starting disconnected, e.g. connect when the daemon attaches)
 2. Wire up char device registration
 3. Implement capture timer + ring buffer (read plane->state->fb)

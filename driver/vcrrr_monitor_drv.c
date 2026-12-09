@@ -429,6 +429,14 @@ static int vcrrr_probe(struct platform_device *pdev)
 	/* Create initial atomic state via the .reset hooks. */
 	drm_mode_config_reset(drm);
 
+	/*
+	 * No connector has DRM_CONNECTOR_POLL_* flags, so nothing is polled.
+	 * This enables delivery: a status change found by a probe (e.g. a
+	 * write to the connector's sysfs "status") only becomes a HOTPLUG=1
+	 * uevent when poll_enabled is set. Managed: drm_dev_put() cleans up.
+	 */
+	drmm_kms_helper_poll_init(drm);
+
 	/* Register DRM device */
 	pr_info(DRIVER_NAME ": step 8 - drm_dev_register\n");
 	ret = drm_dev_register(drm, 0);
