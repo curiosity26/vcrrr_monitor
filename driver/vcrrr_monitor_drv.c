@@ -92,8 +92,38 @@ static const struct drm_mode_config_funcs vcrrr_mode_config_funcs = {
  * Plane helpers
  * --------------------------------------------------------------------------- */
 
+static int vcrrr_plane_atomic_check(struct drm_plane *plane,
+				    struct drm_atomic_state *state)
+{
+	struct drm_plane_state *new_state =
+		drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state = NULL;
+
+	if (new_state->crtc)
+		crtc_state = drm_atomic_get_new_crtc_state(state,
+							   new_state->crtc);
+
+	/* Full-screen primary only: no scaling, no positioning. */
+	return drm_atomic_helper_check_plane_state(new_state, crtc_state,
+						   DRM_PLANE_NO_SCALING,
+						   DRM_PLANE_NO_SCALING,
+						   false, false);
+}
+
+/*
+ * drm_atomic_helper_commit_planes() calls atomic_update without a NULL
+ * check, so it is mandatory. There is no scanout hardware: the capture
+ * path will read plane->state->fb when it runs, so nothing to program here.
+ */
+static void vcrrr_plane_atomic_update(struct drm_plane *plane,
+				      struct drm_atomic_state *state)
+{
+}
+
 static const struct drm_plane_helper_funcs vcrrr_plane_helper_funcs = {
 	.prepare_fb = drm_gem_plane_helper_prepare_fb,
+	.atomic_check = vcrrr_plane_atomic_check,
+	.atomic_update = vcrrr_plane_atomic_update,
 };
 
 static const struct drm_plane_funcs vcrrr_plane_funcs = {
