@@ -31,6 +31,7 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
+#include <drm/drm_vblank_helper.h>
 #include <drm/drm_mode_config.h>
 
 #include "vcrrr_internal.h"
@@ -157,8 +158,15 @@ static const struct drm_encoder_funcs vcrrr_encoder_funcs = {
  * CRTC helpers
  * --------------------------------------------------------------------------- */
 
+/*
+ * Vblank comes from the DRM vblank-timer helpers: an hrtimer per CRTC whose
+ * interval is the current mode's frame duration (clock / (htotal * vtotal)),
+ * so it tracks the mode rather than VCMIRROR_FPS. atomic_enable/disable turn
+ * vblank on and off with the CRTC; atomic_flush arms or sends the commit's
+ * pending page-flip event, which is what an atomic commit waits on.
+ */
 static const struct drm_crtc_helper_funcs vcrrr_crtc_helper_funcs = {
-	/* Empty — atomic helpers handle everything */
+	DRM_CRTC_HELPER_VBLANK_FUNCS,
 };
 
 static const struct drm_crtc_funcs vcrrr_crtc_funcs = {
@@ -168,14 +176,22 @@ static const struct drm_crtc_funcs vcrrr_crtc_funcs = {
 	/* No .destroy: drmm_* init/alloc registers the cleanup. */
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
+	DRM_CRTC_VBLANK_TIMER_FUNCS,
 };
 
 /* ---------------------------------------------------------------------------
  * DRM driver definition
  * --------------------------------------------------------------------------- */
 
+/* open/release/ioctl/poll/read/mmap for /dev/dri/cardN. Without .fops,
+ * drm_stub_open() fails every open with -ENODEV. */
+DEFINE_DRM_GEM_FOPS(vcrrr_drm_fops);
+
 static const struct drm_driver vcrrr_drm_driver = {
 	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
+	/* shmem-backed GEM: dumb buffers live in system memory (see ARCHITECTURE). */
+	DRM_GEM_SHMEM_DRIVER_OPS,
+	.fops = &vcrrr_drm_fops,
 
 	.name = DRIVER_NAME,
 	.desc = DRIVER_DESC,

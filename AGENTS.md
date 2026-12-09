@@ -48,6 +48,8 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
   (or a DRM lock held); later insmods block silently. Check
   `/sys/module/vcrrr_monitor/initstate` and `journalctl -k`; only a VM reboot
   (`prlctl reset`; graceful restart hangs) clears it
+- modetest: `-M vcrrr_monitor` alone fails (libdrm's name lookup skips
+  devices with a busid); use `-M vcrrr_monitor -D vcrrr_monitor`
 - Never rmmod a build known to be broken: reboot instead
 - `dmesg -C` clears the buffer — useful for isolating new module output
 - insmod may hang if DRM objects are incomplete — add debug prints between steps
@@ -81,15 +83,17 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
 - All display objects DRM-managed (drmm_*), with atomic state hooks ✅
 - The old "insmod hang" was a module stuck in `coming` after a Dec 6 oops;
   see research/drm-debug-notes.md
-- **Not yet tested:** any atomic commit (nothing has enabled the output;
-  Mutter hasn't opened card0)
+- Device node opens (driver .fops), dumb buffers via shmem GEM ✅
+- Vblank via DRM vblank-timer helpers (hrtimer, period from the mode) —
+  **implemented, not yet exercised**: no atomic commit has enabled the CRTC
+- GNOME/Mutter opens card0 ("Added device ... using atomic mode setting") but
+  creates no monitor for the connector (absent from `gdctl show`); logind
+  holds DRM master, so modetest gets EACCES while the session is up
 
 ## Next Steps
-1. Vblank: `drm_vblank_init` is called but the CRTC has no enable/disable_vblank
-   or vblank events, so atomic commits will stall waiting on flip_done. Either
-   implement an hrtimer-driven vblank (fits the 30 Hz capture timer) or drop
-   drm_vblank_init until then. Derive the period from the mode
-   (clock / (htotal * vtotal)), not VCMIRROR_FPS: CVT modes run at 29.98-29.99 Hz
-2. Verify GNOME/Mutter sees the virtual display (may need a udev seat tag)
+1. Exercise vblank: modeset + page flips (`modetest -M vcrrr_monitor -D
+   vcrrr_monitor -s <conn>:1920x1080 -v`) needs DRM master, i.e. no
+   compositor on the card (VT switch or stop the session)
+2. Find why Mutter adds the GPU but no monitor for Virtual-17
 3. Wire up char device registration
 4. Implement capture timer + ring buffer
