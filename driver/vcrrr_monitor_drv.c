@@ -23,6 +23,7 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_gem.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
@@ -30,6 +31,7 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
+#include <drm/drm_mode_config.h>
 
 #include "vcrrr_internal.h"
 #include "vcrrr_ioctl.h"
@@ -115,8 +117,10 @@ static const struct drm_plane_helper_funcs vcrrr_plane_helper_funcs = {
 static const struct drm_plane_funcs vcrrr_plane_funcs = {
 	.update_plane = drm_atomic_helper_update_plane,
 	.disable_plane = drm_atomic_helper_disable_plane,
-	.destroy = drm_plane_cleanup,
+	/* No .destroy: drmm_* init/alloc registers the cleanup. */
 	.reset = drm_atomic_helper_plane_reset,
+	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
 };
 
 /* ---------------------------------------------------------------------------
@@ -125,12 +129,24 @@ static const struct drm_plane_funcs vcrrr_plane_funcs = {
 
 static int vcrrr_connector_get_modes(struct drm_connector *connector)
 {
-	int i;
+	int i, count = 0;
 
-	for (i = 0; i < VCMIRROR_NUM_MODES; i++)
-		drm_mode_probed_add(connector, (struct drm_display_mode *)&vcrrr_modes[i]);
+	/*
+	 * drm_mode_probed_add() links the mode into the connector's list and
+	 * the core frees it later, so it needs a heap copy per probe. The
+	 * table itself is const (read-only memory).
+	 */
+	for (i = 0; i < VCMIRROR_NUM_MODES; i++) {
+		struct drm_display_mode *mode;
 
-	return VCMIRROR_NUM_MODES;
+		mode = drm_mode_duplicate(connector->dev, &vcrrr_modes[i]);
+		if (!mode)
+			break;
+		drm_mode_probed_add(connector, mode);
+		count++;
+	}
+
+	return count;
 }
 
 static const struct drm_connector_helper_funcs vcrrr_connector_helper_funcs = {
@@ -140,7 +156,9 @@ static const struct drm_connector_helper_funcs vcrrr_connector_helper_funcs = {
 static const struct drm_connector_funcs vcrrr_connector_funcs = {
 	.fill_modes = drm_helper_probe_single_connector_modes,
 	.reset = drm_atomic_helper_connector_reset,
-	.destroy = drm_connector_cleanup,
+	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+	/* No .destroy: drmm_* init/alloc registers the cleanup. */
 };
 
 /* ---------------------------------------------------------------------------
@@ -148,7 +166,7 @@ static const struct drm_connector_funcs vcrrr_connector_funcs = {
  * --------------------------------------------------------------------------- */
 
 static const struct drm_encoder_funcs vcrrr_encoder_funcs = {
-	.destroy = drm_encoder_cleanup,
+	/* No .destroy: drmm_* init/alloc registers the cleanup. */
 };
 
 /* ---------------------------------------------------------------------------
@@ -161,7 +179,9 @@ static const struct drm_crtc_helper_funcs vcrrr_crtc_helper_funcs = {
 
 static const struct drm_crtc_funcs vcrrr_crtc_funcs = {
 	.reset = drm_atomic_helper_crtc_reset,
-	.destroy = drm_crtc_cleanup,
+	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	/* No .destroy: drmm_* init/alloc registers the cleanup. */
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
 };
@@ -189,30 +209,46 @@ static const uint32_t vcrrr_plane_formats[] = {
 	DRM_FORMAT_XRGB8888,
 };
 
-static int vcrrr_connector_init(struct drm_device *drm,
-				struct vcrrr_connector **out)
+/*
+ * All display objects are DRM-managed: their memory and their cleanup are
+ * released by drm_dev_put() when the last reference goes away, in reverse
+ * order of registration (cleanup first, then the memory). Nothing here is
+ * freed by hand.
+ */
+
+/* Returns the plane or an ERR_PTR. */
+static struct drm_plane *vcrrr_plane_init(struct drm_device *drm)
 {
-	struct vcrrr_connector *conn;
-	int ret;
+	struct vcrrr_plane *vp;
 
-	conn = kzalloc(sizeof(*conn), GFP_KERNEL);
-	if (!conn)
-		return -ENOMEM;
+	/* possible_crtcs is set once the CRTC exists (see vcrrr_probe). */
+	vp = drmm_universal_plane_alloc(drm, struct vcrrr_plane, plane, 0,
+					&vcrrr_plane_funcs,
+					vcrrr_plane_formats,
+					ARRAY_SIZE(vcrrr_plane_formats),
+					NULL, /* linear modifier only */
+					DRM_PLANE_TYPE_PRIMARY, "vcrrr-plane");
+	if (IS_ERR(vp))
+		return ERR_CAST(vp);
 
-	ret = drmm_connector_init(drm, &conn->connector,
-				  &vcrrr_connector_funcs,
-				  DRM_MODE_CONNECTOR_VIRTUAL, NULL);
-	if (ret) {
-		kfree(conn);
-		return ret;
-	}
+	drm_plane_helper_add(&vp->plane, &vcrrr_plane_helper_funcs);
+	return &vp->plane;
+}
 
-	drm_connector_helper_add(&conn->connector,
-				 &vcrrr_connector_helper_funcs);
+/* Returns the CRTC or an ERR_PTR. */
+static struct drm_crtc *vcrrr_crtc_init(struct drm_device *drm,
+					struct drm_plane *primary)
+{
+	struct vcrrr_crtc *vc;
 
-	conn->connector.status = connector_status_connected;
-	*out = conn;
-	return 0;
+	vc = drmm_crtc_alloc_with_planes(drm, struct vcrrr_crtc, crtc,
+					 primary, NULL, &vcrrr_crtc_funcs,
+					 "vcrrr-crtc");
+	if (IS_ERR(vc))
+		return ERR_CAST(vc);
+
+	drm_crtc_helper_add(&vc->crtc, &vcrrr_crtc_helper_funcs);
+	return &vc->crtc;
 }
 
 static int vcrrr_encoder_init(struct drm_device *drm,
@@ -221,67 +257,40 @@ static int vcrrr_encoder_init(struct drm_device *drm,
 	struct drm_encoder *enc;
 	int ret;
 
-	enc = kzalloc(sizeof(*enc), GFP_KERNEL);
+	enc = drmm_kzalloc(drm, sizeof(*enc), GFP_KERNEL);
 	if (!enc)
 		return -ENOMEM;
 
 	ret = drmm_encoder_init(drm, enc, &vcrrr_encoder_funcs,
 				DRM_MODE_ENCODER_VIRTUAL, "vcrrr-enc");
-	if (ret) {
-		kfree(enc);
+	if (ret)
 		return ret;
-	}
 
 	*out = enc;
 	return 0;
 }
 
-static int vcrrr_crtc_init(struct drm_device *drm, struct drm_crtc **out)
+static int vcrrr_connector_init(struct drm_device *drm,
+				struct vcrrr_connector **out)
 {
-	struct drm_crtc *crtc;
+	struct vcrrr_connector *conn;
 	int ret;
 
-	crtc = kzalloc(sizeof(*crtc), GFP_KERNEL);
-	if (!crtc)
+	conn = drmm_kzalloc(drm, sizeof(*conn), GFP_KERNEL);
+	if (!conn)
 		return -ENOMEM;
 
-	ret = drmm_crtc_init_with_planes(drm, crtc, NULL, NULL,
-					  &vcrrr_crtc_funcs, "vcrrr-crtc");
-	if (ret) {
-		kfree(crtc);
+	ret = drmm_connector_init(drm, &conn->connector,
+				  &vcrrr_connector_funcs,
+				  DRM_MODE_CONNECTOR_VIRTUAL, NULL);
+	if (ret)
 		return ret;
-	}
 
-	drm_crtc_helper_add(crtc, &vcrrr_crtc_helper_funcs);
-	*out = crtc;
-	return 0;
-}
+	drm_connector_helper_add(&conn->connector,
+				 &vcrrr_connector_helper_funcs);
 
-static int vcrrr_plane_init(struct drm_device *drm,
-			    struct drm_plane **out)
-{
-	struct drm_plane *plane;
-	int ret;
-
-	plane = kzalloc(sizeof(*plane), GFP_KERNEL);
-	if (!plane)
-		return -ENOMEM;
-
-	ret = drm_universal_plane_init(drm, plane,
-				       ~0u, /* all CRTCs */
-				       &vcrrr_plane_funcs,
-				       vcrrr_plane_formats,
-				       ARRAY_SIZE(vcrrr_plane_formats),
-				       NULL, /* linear modifier only */
-				       DRM_PLANE_TYPE_PRIMARY,
-				       "vcrrr-plane");
-	if (ret) {
-		kfree(plane);
-		return ret;
-	}
-
-	drm_plane_helper_add(plane, &vcrrr_plane_helper_funcs);
-	*out = plane;
+	conn->connector.status = connector_status_connected;
+	*out = conn;
 	return 0;
 }
 
@@ -340,49 +349,55 @@ static int vcrrr_probe(struct platform_device *pdev)
 	drm->mode_config.max_width = 7680;
 	drm->mode_config.max_height = 4320;
 
-	/* Create connector */
-	pr_info(DRIVER_NAME ": step 2 - connector init\n");
+	/* Primary plane first: the CRTC takes it at init time. */
+	pr_info(DRIVER_NAME ": step 2 - plane init\n");
+	plane = vcrrr_plane_init(drm);
+	if (IS_ERR(plane)) {
+		ret = PTR_ERR(plane);
+		pr_err(DRIVER_NAME ": plane init failed: %d\n", ret);
+		goto err_cleanup;
+	}
+
+	pr_info(DRIVER_NAME ": step 3 - crtc init\n");
+	crtc = vcrrr_crtc_init(drm, plane);
+	if (IS_ERR(crtc)) {
+		ret = PTR_ERR(crtc);
+		pr_err(DRIVER_NAME ": crtc init failed: %d\n", ret);
+		goto err_cleanup;
+	}
+	plane->possible_crtcs = drm_crtc_mask(crtc);
+
+	pr_info(DRIVER_NAME ": step 4 - encoder init\n");
+	ret = vcrrr_encoder_init(drm, &enc);
+	if (ret) {
+		pr_err(DRIVER_NAME ": encoder init failed: %d\n", ret);
+		goto err_cleanup;
+	}
+	enc->possible_crtcs = drm_crtc_mask(crtc);
+
+	pr_info(DRIVER_NAME ": step 5 - connector init\n");
 	ret = vcrrr_connector_init(drm, &conn);
 	if (ret) {
 		pr_err(DRIVER_NAME ": connector init failed: %d\n", ret);
 		goto err_cleanup;
 	}
 
-	/* Create encoder */
-	pr_info(DRIVER_NAME ": step 3 - encoder init\n");
-	ret = vcrrr_encoder_init(drm, &enc);
-	if (ret) {
-		pr_err(DRIVER_NAME ": encoder init failed: %d\n", ret);
-		goto err_cleanup;
-	}
-
-	/* Create CRTC */
-	pr_info(DRIVER_NAME ": step 4 - crtc init\n");
-	ret = vcrrr_crtc_init(drm, &crtc);
-	if (ret) {
-		pr_err(DRIVER_NAME ": crtc init failed: %d\n", ret);
-		goto err_cleanup;
-	}
-
-	/* Create primary plane */
-	pr_info(DRIVER_NAME ": step 5 - plane init\n");
-	ret = vcrrr_plane_init(drm, &plane);
-	if (ret) {
-		pr_err(DRIVER_NAME ": plane init failed: %d\n", ret);
-		goto err_cleanup;
-	}
-
-	/* Link connector -> encoder */
 	pr_info(DRIVER_NAME ": step 6 - attach encoder\n");
-	drm_connector_attach_encoder(&conn->connector, enc);
+	ret = drm_connector_attach_encoder(&conn->connector, enc);
+	if (ret) {
+		pr_err(DRIVER_NAME ": attach encoder failed: %d\n", ret);
+		goto err_cleanup;
+	}
 
-	/* Initialize vblank */
 	pr_info(DRIVER_NAME ": step 7 - vblank init\n");
 	ret = drm_vblank_init(drm, 1);
 	if (ret) {
 		pr_err(DRIVER_NAME ": vblank init failed: %d\n", ret);
 		goto err_cleanup;
 	}
+
+	/* Create initial atomic state via the .reset hooks. */
+	drm_mode_config_reset(drm);
 
 	/* Register DRM device */
 	pr_info(DRIVER_NAME ": step 8 - drm_dev_register\n");
@@ -401,7 +416,9 @@ static int vcrrr_probe(struct platform_device *pdev)
 err_cleanup:
 	/* drmm_mode_config_init() registered a managed cleanup; the final
 	 * drm_dev_put() runs it. Calling drm_mode_config_cleanup() here would
-	 * clean up twice. */
+	 * clean up twice. vcrrr itself is devm memory, freed when probe fails,
+	 * so drop the global pointer to it. */
+	vcrrr_dev = NULL;
 	drm_dev_put(drm);
 	return ret;
 }
@@ -412,6 +429,8 @@ static void vcrrr_remove(struct platform_device *pdev)
 
 	if (vcrrr && vcrrr->drm_ptr) {
 		drm_dev_unregister(vcrrr->drm_ptr);
+		/* Disable any output a client enabled before tearing down. */
+		drm_atomic_helper_shutdown(vcrrr->drm_ptr);
 		drm_dev_put(vcrrr->drm_ptr);
 	}
 

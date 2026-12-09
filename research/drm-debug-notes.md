@@ -1,6 +1,32 @@
 # Research Notes — DRM Virtual Display Drivers
 
-## Problem: Module hangs on insmod after adding display objects
+## Resolved (2026-12-08): the "hang" was a leftover from an earlier oops
+
+The probe never hung. On Dec 6 18:07 the first insmod of a build without
+`drmm_mode_config_init()` oopsed (journal: `journalctl -k`):
+
+    Unable to handle kernel NULL pointer dereference at virtual address 0000000000000044
+    pc : drm_mode_config_validate+0x90/0x560
+     drm_dev_register+0x23c/0x320
+     vcrrr_probe+0xc8/0x138 [vcrrr_monitor]
+
+(x21 = 0xfffffffffffffff8: a list entry computed from a NULL `next`, i.e. the
+mode_config object lists were never initialized.)
+
+The oops killed that insmod but left the module in `coming` state
+(`/sys/module/vcrrr_monitor/initstate`). Every later insmod of a module with
+the same name blocks in `module_patient_check_exists` waiting for it, forever,
+without running any of its own code. That's why no new debug prints appeared,
+and none of the hypotheses below (vblank, mode dimensions, drmm deadlock)
+applied. A module stuck in `coming` can't be unloaded: reboot the VM.
+
+How to spot it next time:
+- `cat /sys/module/vcrrr_monitor/initstate` says `coming` with no task in
+  `do_init_module` (`grep -l do_init_module /proc/*/task/*/stack`)
+- `cat /proc/<insmod pid>/stack` shows `module_patient_check_exists`
+- `journalctl -k | grep -E "Oops|Unable to handle"` (dmesg -C doesn't clear the journal)
+
+## (Superseded) Problem: Module hangs on insmod after adding display objects
 
 ### Symptom
 - `insmod vcrrr_monitor.ko` never returns (hangs indefinitely)

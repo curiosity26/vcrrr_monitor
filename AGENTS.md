@@ -17,7 +17,7 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
 - **Build:** `cd /tmp/vcrrr_src && make KDIR=/lib/modules/$(uname -r)/build`
 - **Load:** `rmmod vcrrr_monitor 2>/dev/null; insmod /tmp/vcrrr_src/vcrrr_monitor.ko`
 - **Check:** `dmesg | grep vcrrr; ls /sys/class/drm/`
-- Kernel headers at `/usr/src/linux-headers-7.0.0-43-generic/`
+- Kernel headers at `/usr/src/linux-headers-$(uname -r)/` (7.0.0-44-generic since 2026-12-08)
 - Module source synced to VM at `/tmp/vcrrr_src/`
 - **Guardrails check:** `~/.claude/skills/c-cpp-guardrails/scripts/check.sh` runs
   `tools/vm-build.sh`, which copies `driver/` into a fresh `/tmp/vcrrr_guardrails/`
@@ -44,6 +44,11 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
 - `prlctl exec` intermittently fails with `PrlJob_GetRetCode/GetResult: Invalid
   argument` and no output; the vm-*.sh tools detect this with a sentinel line
   and retry, so empty output is never read as success
+- A kernel oops in module init/exit leaves the module stuck in `coming`/`going`
+  (or a DRM lock held); later insmods block silently. Check
+  `/sys/module/vcrrr_monitor/initstate` and `journalctl -k`; only a VM reboot
+  (`prlctl reset`; graceful restart hangs) clears it
+- Never rmmod a build known to be broken: reboot instead
 - `dmesg -C` clears the buffer — useful for isolating new module output
 - insmod may hang if DRM objects are incomplete — add debug prints between steps
 - `drm_mode_config_init` must be called before setting `.funcs` (use `drmm_mode_config_init`)
@@ -67,19 +72,23 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
 ```
 
 ## Current State (as of last commit)
-- Module compiles with `-Werror` on kernel 7.0.0-43-generic ✅ (earlier "clean"
-  builds ignored a `warn_unused_result` on `drmm_mode_config_init`, and the
-  guardrails build step in 5ce461f could not fail; both fixed)
-- Display objects wired up (connector, encoder, CRTC, plane) ✅
-- Debug prints added between all probe steps ✅
-- Mode config dimensions set (min 64x64, max 7680x4320) ✅
-- `drm_vblank_init(drm, 1)` added ✅
-- **Hanging on insmod** — debug prints not appearing in dmesg, need to investigate why
+- Module compiles with `-Werror` on kernel 7.0.0-44-generic; guardrails check
+  (build + clang-tidy) passes ✅
+- Loads on the VM: probe completes with no warnings, `card0` registered,
+  connector `Virtual-*` connected, modes 3840x2160 + 1920x1080 ✅
+- All display objects DRM-managed (drmm_*), with atomic state hooks ✅
+- The old "insmod hang" was a module stuck in `coming` after a Dec 6 oops;
+  see research/drm-debug-notes.md
+- **Not yet tested:** `rmmod` of a working build (remove path now calls
+  `drm_atomic_helper_shutdown`), and any atomic commit (nothing has enabled
+  the output; Mutter hasn't opened card0)
 
 ## Next Steps
-1. Determine why debug prints aren't showing (is the new .ko actually loaded?)
-2. Identify exact hang point in probe()
-3. Get card2 to appear in /sys/class/drm/
-4. Verify GNOME/Mutter sees the virtual display
-5. Wire up char device registration
-6. Implement capture timer + ring buffer
+1. Test rmmod/reload cycle
+2. Vblank: `drm_vblank_init` is called but the CRTC has no enable/disable_vblank
+   or vblank events, so atomic commits will stall waiting on flip_done. Either
+   implement an hrtimer-driven vblank (fits the 30 Hz capture timer) or drop
+   drm_vblank_init until then
+3. Verify GNOME/Mutter sees the virtual display (may need a udev seat tag)
+4. Wire up char device registration
+5. Implement capture timer + ring buffer
