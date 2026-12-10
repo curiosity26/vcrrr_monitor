@@ -4,12 +4,15 @@
 //! missed. This is what `vcrrr-daemon` runs; use it directly to record
 //! without the D-Bus service.
 
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use crate::audio::{AudioCapture, AudioSource, BYTES_PER_SEC};
 use crate::device::{Device, RingReader};
 use crate::encode::{segment_path, EncodeOptions, Encoder};
 use crate::error::{Error, Result};
@@ -117,15 +120,34 @@ pub struct RecordOptions {
     /// this deadline, whichever comes first (a compositor shows black on a
     /// freshly plugged-in monitor). `None`: record from the first frame.
     pub wait_for_content_until: Option<Instant>,
+    /// Sound to mux in ([`AudioSource::None`] for a silent video).
+    pub audio: AudioSource,
 }
 
 impl RecordOptions {
+    /// Defaults: H.264 CRF 18, 30 fps, no content wait, no audio.
     pub fn new(output: impl Into<PathBuf>) -> Self {
-        Self { output: output.into(), encode: EncodeOptions::default(), fps: FPS, wait_for_content_until: None }
+        Self {
+            output: output.into(),
+            encode: EncodeOptions::default(),
+            fps: FPS,
+            wait_for_content_until: None,
+            audio: AudioSource::None,
+        }
     }
 }
 
 type SharedPaths = Arc<Mutex<Vec<PathBuf>>>;
+
+/// Where captured audio goes: the current segment's ffmpeg audio input.
+/// `epoch` changes with every new segment, restarting the audio clock.
+#[derive(Default)]
+struct AudioSink {
+    writer: Option<File>,
+    epoch: u64,
+}
+
+type SharedSink = Arc<Mutex<AudioSink>>;
 
 /// A running recording.
 ///
@@ -148,6 +170,13 @@ pub struct Recording {
     stats: Arc<Stats>,
     files: SharedPaths,
     output: PathBuf,
+    paused: Arc<AtomicBool>,
+    audio: Option<AudioThread>,
+}
+
+struct AudioThread {
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
 }
 
 impl Recording {
@@ -156,17 +185,60 @@ impl Recording {
     /// but call this only after START succeeded: START allocates the ring.
     /// The thread ends when the device reports end of stream (after STOP,
     /// or when the monitor is unplugged).
+    ///
+    /// Audio: with [`AudioSource::Apps`] a capture that cannot start is an
+    /// error; with [`AudioSource::System`] the recording goes on silent
+    /// (logged), since that is only the default.
     pub fn spawn(reader: Device, opts: RecordOptions) -> Result<Self> {
         let reader = RingReader::new(reader)?;
         let stats = Arc::new(Stats::default());
         stats.waiting_for_content.store(opts.wait_for_content_until.is_some(), Ordering::Relaxed);
         let files: SharedPaths = Default::default();
         let output = opts.output.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+
+        let capture = match &opts.audio {
+            AudioSource::None => None,
+            src @ AudioSource::System => match AudioCapture::start(src) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    log::warn!("recording without sound: {e}");
+                    None
+                }
+            },
+            src @ AudioSource::Apps(_) => Some(AudioCapture::start(src)?),
+        };
+        let sink: SharedSink = Default::default();
+        let audio = match capture {
+            Some(capture) => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let (sk, ps, sp) = (sink.clone(), paused.clone(), stop.clone());
+                let thread = std::thread::Builder::new()
+                    .name("vcrrr-audio".into())
+                    .spawn(move || pump_audio(capture, &sk, &ps, &sp))?;
+                Some(AudioThread { stop, thread })
+            }
+            None => None,
+        };
+        let with_audio = audio.is_some();
+
         let (st, fl) = (stats.clone(), files.clone());
         let thread = std::thread::Builder::new()
             .name("vcrrr-recorder".into())
-            .spawn(move || run(reader, opts, &st, &fl))?;
-        Ok(Self { thread: Some(thread), stats, files, output })
+            .spawn(move || run(reader, opts, &st, &fl, with_audio.then_some(&sink)))?;
+        Ok(Self { thread: Some(thread), stats, files, output, paused, audio })
+    }
+
+    /// Pauses (or resumes) the audio along with a device PAUSE (RESUME):
+    /// sound while paused is dropped, as the video is. Call it right after
+    /// the device ioctl.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// True if this recording has a sound track.
+    pub fn has_audio(&self) -> bool {
+        self.audio.is_some()
     }
 
     /// Live counters.
@@ -199,6 +271,10 @@ impl Recording {
             .take()
             .map(|t| t.join().unwrap_or_else(|_| Err(Error::Other("recorder thread panicked".into()))))
             .unwrap_or(Ok(()));
+        if let Some(a) = self.audio.take() {
+            a.stop.store(true, Ordering::Relaxed);
+            let _ = a.thread.join();
+        }
         let summary = Summary {
             files: self.files.lock().unwrap().clone(),
             frames_written: self.stats.frames_written.load(Ordering::Relaxed),
@@ -213,7 +289,13 @@ impl Recording {
 /// repeating the frame that follows it: the one before is no longer pinned
 /// and may already be overwritten. At 1/30 s per frame the difference is
 /// not visible, and the duration stays right.
-fn run(mut reader: RingReader, opts: RecordOptions, stats: &Stats, files: &SharedPaths) -> Result<()> {
+fn run(
+    mut reader: RingReader,
+    opts: RecordOptions,
+    stats: &Stats,
+    files: &SharedPaths,
+    audio: Option<&SharedSink>,
+) -> Result<()> {
     let fps = opts.fps;
     let mut wait_until = opts.wait_for_content_until;
     let mut enc: Option<Encoder> = None;
@@ -241,11 +323,19 @@ fn run(mut reader: RingReader, opts: RecordOptions, stats: &Stats, files: &Share
             // Resolution changed (or first frame): new output file.
             if enc.as_ref().is_none_or(|e| e.width != hdr.width || e.height != hdr.height) {
                 if let Some(e) = enc.take() {
+                    detach_audio(audio);
                     e.finish()?;
                 }
                 let index = files.lock().unwrap().len();
                 let path = segment_path(&opts.output, index);
-                enc = Some(Encoder::spawn(&opts.encode, hdr.width, hdr.height, fps, path.clone())?);
+                let e = Encoder::spawn(&opts.encode, hdr.width, hdr.height, fps, audio.is_some(), path.clone())?;
+                // Audio starts with the segment's first frame.
+                if let Some(sink) = audio {
+                    let mut s = sink.lock().unwrap();
+                    s.writer = e.audio_writer();
+                    s.epoch += 1;
+                }
+                enc = Some(e);
                 files.lock().unwrap().push(path);
                 timeline = Timeline::new(fps);
             }
@@ -264,11 +354,130 @@ fn run(mut reader: RingReader, opts: RecordOptions, stats: &Stats, files: &Share
         Ok(())
     })();
 
-    // Finalize whatever was written, even after an error.
+    // Finalize whatever was written, even after an error. The audio pipe
+    // must close too, or ffmpeg waits on it.
+    detach_audio(audio);
     let finished = enc.map(Encoder::finish).transpose();
     result?;
     finished?;
     Ok(())
+}
+
+fn detach_audio(audio: Option<&SharedSink>) {
+    if let Some(sink) = audio {
+        sink.lock().unwrap().writer = None;
+    }
+}
+
+/// Writes `data` without blocking, in PIPE_BUF (4 KiB) chunks, which a
+/// non-blocking pipe takes whole or not at all, so samples are never split.
+/// Stops at the first chunk that does not fit (the rest is dropped; the
+/// clock refills with silence). Adds what was written to `written`; false
+/// if ffmpeg is gone.
+fn write_audio(w: &mut File, data: &[u8], written: &mut u64) -> bool {
+    for chunk in data.chunks(4096) {
+        loop {
+            match w.write(chunk) {
+                Ok(n) if n == chunk.len() => {
+                    *written += n as u64;
+                    break;
+                }
+                // A partial write cannot happen for <= PIPE_BUF bytes;
+                // treat it like a closed pipe rather than misalign samples.
+                Ok(_) => return false,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Audio the clock says should have been written by now, in whole frames.
+fn audio_target(active: Duration) -> u64 {
+    let bytes = (active.as_secs_f64() * BYTES_PER_SEC as f64) as u64;
+    bytes - bytes % 4
+}
+
+/// Forwards captured audio to the current segment, paced by the clock:
+/// PipeWire sends nothing while nothing plays (an idle output suspends, an
+/// app capture with nothing linked is not scheduled), so gaps longer than
+/// `MAX_BEHIND` are filled with silence and the sound stays in step with
+/// the video, whose timeline is the clock too. Audio arriving more than
+/// `MAX_AHEAD` early is dropped. Paused time is not counted, and its sound
+/// is dropped.
+fn pump_audio(mut capture: AudioCapture, sink: &SharedSink, paused: &AtomicBool, stop: &AtomicBool) {
+    const MAX_BEHIND: Duration = Duration::from_millis(100);
+    const REFILL_TO: Duration = Duration::from_millis(50);
+    const MAX_AHEAD: Duration = Duration::from_millis(200);
+    let mut buf = vec![0u8; BYTES_PER_SEC / 10];
+    let silence = vec![0u8; BYTES_PER_SEC / 10];
+    // A pipe read can end mid-sample: whole 4-byte frames go out, the rest
+    // waits for the next read.
+    let mut carry: Vec<u8> = Vec::with_capacity(buf.len() + 4);
+    let mut epoch = 0;
+    let mut written: u64 = 0;
+    let mut active = Duration::ZERO;
+    let mut last = Instant::now();
+
+    while !stop.load(Ordering::Relaxed) {
+        let got = match capture.read_timeout(&mut buf, Duration::from_millis(20)) {
+            Ok(Some(0)) => break,
+            Ok(n) => n,
+            Err(e) => {
+                log::warn!("audio capture: {e}");
+                break;
+            }
+        };
+        let now = Instant::now();
+        let dt = now - last;
+        last = now;
+
+        if let Some(n) = got {
+            carry.extend_from_slice(&buf[..n]);
+        }
+        let whole = carry.len() - carry.len() % 4;
+
+        let mut s = sink.lock().unwrap();
+        if s.epoch != epoch {
+            epoch = s.epoch;
+            written = 0;
+            active = Duration::ZERO;
+        }
+        let Some(w) = s.writer.as_mut() else {
+            carry.drain(..whole);
+            continue;
+        };
+        if paused.load(Ordering::Relaxed) {
+            carry.drain(..whole);
+            continue;
+        }
+        active += dt;
+        let target = audio_target(active);
+
+        let mut ok = true;
+        if whole > 0 && written < target + audio_target(MAX_AHEAD) {
+            ok = write_audio(w, &carry[..whole], &mut written);
+        }
+        carry.drain(..whole);
+        if ok && target > written + audio_target(MAX_BEHIND) {
+            let mut gap = target - audio_target(REFILL_TO) - written;
+            while ok && gap > 0 {
+                let n = usize::try_from(gap).unwrap_or(usize::MAX).min(silence.len());
+                let before = written;
+                ok = write_audio(w, &silence[..n], &mut written);
+                if written - before < n as u64 {
+                    break; // pipe full: try again next round
+                }
+                gap -= n as u64;
+            }
+        }
+        if !ok {
+            // ffmpeg is gone; the video side reports why.
+            s.writer = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -279,6 +488,13 @@ mod tests {
 
     fn frame(w: u32, h: u32, fill: [u8; 4]) -> Vec<u8> {
         fill.iter().copied().cycle().take((w * h * 4) as usize).collect()
+    }
+
+    #[test]
+    fn audio_clock_counts_whole_frames() {
+        assert_eq!(audio_target(Duration::from_secs(1)), BYTES_PER_SEC as u64);
+        assert_eq!(audio_target(Duration::from_millis(10)) % 4, 0);
+        assert_eq!(audio_target(Duration::ZERO), 0);
     }
 
     #[test]

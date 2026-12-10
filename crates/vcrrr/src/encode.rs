@@ -3,15 +3,27 @@
 //!
 //! Needs `ffmpeg` with libx264 on `PATH`.
 
+use std::fs::File;
 use std::io::{Read, Write};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread::JoinHandle;
 
+use nix::fcntl::OFlag;
+
 use crate::error::{Error, Result};
 
-/// Size asked for the pipe into ffmpeg.
+/// Size asked for the pipes into ffmpeg (the unprivileged maximum by
+/// default).
 const PIPE_BYTES: i32 = 1 << 20;
+
+fn set_pipe_size(pipe: &impl AsFd) {
+    if let Err(e) = nix::fcntl::fcntl(pipe, nix::fcntl::FcntlArg::F_SETPIPE_SZ(PIPE_BYTES)) {
+        log::debug!("F_SETPIPE_SZ: {e}");
+    }
+}
 
 /// How frames are encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +52,9 @@ impl EncodeOptions {
 }
 
 /// ffmpeg arguments for one segment of `width`x`height` frames at `fps`.
-pub fn ffmpeg_args(opts: &EncodeOptions, width: u32, height: u32, fps: u32, out: &Path) -> Vec<String> {
+/// With `audio`, raw 48 kHz stereo s16le comes on file descriptor 3 and is
+/// muxed in (AAC, or FLAC when lossless).
+pub fn ffmpeg_args(opts: &EncodeOptions, width: u32, height: u32, fps: u32, audio: bool, out: &Path) -> Vec<String> {
     let mut a: Vec<String> = [
         "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
         "-f", "rawvideo", "-pix_fmt", "bgr0",
@@ -56,6 +70,24 @@ pub fn ffmpeg_args(opts: &EncodeOptions, width: u32, height: u32, fps: u32, out:
         "-i".into(),
         "pipe:0".into(),
     ]);
+    if audio {
+        a.extend(
+            [
+                // The format is given, so no probing: ffmpeg would otherwise
+                // read ~5 s of (real-time) audio before touching the video,
+                // and the stalled video pipe makes the kernel drop frames.
+                "-thread_queue_size", "1024", "-probesize", "32", "-analyzeduration", "0",
+                "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:3",
+                "-map", "0:v", "-map", "1:a",
+            ]
+            .map(String::from),
+        );
+        if opts.lossless {
+            a.extend(["-c:a", "flac"].map(String::from));
+        } else {
+            a.extend(["-c:a", "aac", "-b:a", "192k"].map(String::from));
+        }
+    }
     if opts.lossless {
         // Same bytes in, same bytes out: no colour conversion at all.
         a.extend(["-c:v", "libx264rgb", "-preset", "ultrafast", "-qp", "0"].map(String::from));
@@ -95,6 +127,8 @@ pub fn ffmpeg_args(opts: &EncodeOptions, width: u32, height: u32, fps: u32, out:
 pub struct Encoder {
     child: Child,
     stdin: Option<ChildStdin>,
+    /// Write end of ffmpeg's audio input (its fd 3), if it has one.
+    audio: Option<File>,
     stderr: Option<JoinHandle<String>>,
     pub path: PathBuf,
     pub width: u32,
@@ -102,22 +136,52 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    pub fn spawn(opts: &EncodeOptions, width: u32, height: u32, fps: u32, path: PathBuf) -> Result<Self> {
-        let mut child = Command::new("ffmpeg")
-            .args(ffmpeg_args(opts, width, height, fps, &path))
+    pub fn spawn(opts: &EncodeOptions, width: u32, height: u32, fps: u32, audio: bool, path: PathBuf) -> Result<Self> {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(ffmpeg_args(opts, width, height, fps, audio, &path))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Error::Encoder(format!("starting ffmpeg (is it installed?): {e}")))?;
+            .stderr(Stdio::piped());
+        let mut audio_w = None;
+        let mut audio_r = None;
+        if audio {
+            // Both ends close-on-exec; the child gets the read end as fd 3.
+            let (r, w) = nix::unistd::pipe2(OFlag::O_CLOEXEC).map_err(|e| Error::Encoder(format!("pipe: {e}")))?;
+            let rfd = r.as_raw_fd();
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if rfd == 3 {
+                        // dup2(3, 3) would keep FD_CLOEXEC: clear it instead.
+                        if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    } else if libc::dup2(rfd, 3) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let w = File::from(w);
+            set_pipe_size(&w);
+            // Never block the audio thread on a stalled ffmpeg (it holds
+            // the lock the recorder needs to switch segments): it writes
+            // in PIPE_BUF chunks, which a non-blocking pipe takes whole or
+            // not at all.
+            nix::fcntl::fcntl(&w, nix::fcntl::FcntlArg::F_SETFL(OFlag::O_NONBLOCK))
+                .map_err(|e| Error::Encoder(format!("O_NONBLOCK: {e}")))?;
+            audio_w = Some(w);
+            audio_r = Some(r);
+        }
+        let spawned = cmd.spawn();
+        // Our copy of the read end: only ffmpeg reads it.
+        drop(audio_r);
+        let mut child = spawned.map_err(|e| Error::Encoder(format!("starting ffmpeg (is it installed?): {e}")))?;
         let stdin = child.stdin.take();
         if let Some(pipe) = &stdin {
             // A 33 MB frame through the default 64 KiB pipe is ~500
-            // write/wake round trips; 1 MiB (the unprivileged maximum by
-            // default) cuts that 16-fold. Best effort.
-            if let Err(e) = nix::fcntl::fcntl(pipe, nix::fcntl::FcntlArg::F_SETPIPE_SZ(PIPE_BYTES)) {
-                log::debug!("F_SETPIPE_SZ: {e}");
-            }
+            // write/wake round trips; 1 MiB cuts that 16-fold.
+            set_pipe_size(pipe);
         }
         let mut err = child.stderr.take().ok_or_else(|| Error::Encoder("no stderr pipe".into()))?;
         // Drain stderr so ffmpeg never blocks on it; keep the tail for errors.
@@ -129,7 +193,14 @@ impl Encoder {
             s[tail_start..].to_string()
         });
         log::info!("encoding {width}x{height} to {}", path.display());
-        Ok(Self { child, stdin, stderr: Some(stderr), path, width, height })
+        Ok(Self { child, stdin, audio: audio_w, stderr: Some(stderr), path, width, height })
+    }
+
+    /// A handle to write raw audio (48 kHz stereo s16le) into this
+    /// segment, if it was spawned with audio. Drop it before
+    /// [`finish`](Self::finish).
+    pub fn audio_writer(&self) -> Option<File> {
+        self.audio.as_ref().and_then(|f| f.try_clone().ok())
     }
 
     pub fn write_frame(&mut self, pixels: &[u8]) -> Result<()> {
@@ -142,8 +213,9 @@ impl Encoder {
     }
 
     fn collect_stderr(&mut self) -> String {
-        // Closing stdin first lets an ffmpeg that is still running exit.
+        // Closing its inputs first lets an ffmpeg that is still running exit.
         self.stdin = None;
+        self.audio = None;
         let _ = self.child.wait();
         self.stderr.take().and_then(|h| h.join().ok()).unwrap_or_default()
     }
@@ -151,6 +223,7 @@ impl Encoder {
     /// Ends the stream and waits for ffmpeg to finalize the file.
     pub fn finish(mut self) -> Result<PathBuf> {
         self.stdin = None;
+        self.audio = None;
         let status = self.child.wait()?;
         let tail = self.stderr.take().and_then(|h| h.join().ok()).unwrap_or_default();
         if !status.success() {
@@ -195,7 +268,7 @@ mod tests {
 
     #[test]
     fn lossy_args_tag_bt709_and_fragment() {
-        let a = ffmpeg_args(&EncodeOptions::default(), 3840, 2160, 30, Path::new("/o.mp4"));
+        let a = ffmpeg_args(&EncodeOptions::default(), 3840, 2160, 30, false, Path::new("/o.mp4"));
         let s = a.join(" ");
         assert!(s.contains("-pix_fmt bgr0 -video_size 3840x2160 -framerate 30 -i pipe:0"));
         assert!(s.contains("out_color_matrix=bt709"));
@@ -208,9 +281,20 @@ mod tests {
     }
 
     #[test]
+    fn audio_args() {
+        let lossy = ffmpeg_args(&EncodeOptions::default(), 1920, 1080, 30, true, Path::new("/o.mp4")).join(" ");
+        assert!(lossy.contains("-probesize 32 -analyzeduration 0 -f s16le -ar 48000 -ac 2 -i pipe:3 -map 0:v -map 1:a"));
+        assert!(lossy.contains("-c:a aac -b:a 192k"));
+        let lossless = EncodeOptions { lossless: true, crf: 18 };
+        let l = ffmpeg_args(&lossless, 1920, 1080, 30, true, Path::new("/o.mkv")).join(" ");
+        assert!(l.contains("-c:a flac"));
+        assert!(!ffmpeg_args(&lossless, 1920, 1080, 30, false, Path::new("/o.mkv")).join(" ").contains("pipe:3"));
+    }
+
+    #[test]
     fn lossless_args_skip_conversion() {
         let o = EncodeOptions { lossless: true, crf: 18 };
-        let s = ffmpeg_args(&o, 1920, 1080, 30, Path::new("/o.mkv")).join(" ");
+        let s = ffmpeg_args(&o, 1920, 1080, 30, false, Path::new("/o.mkv")).join(" ");
         assert!(s.contains("libx264rgb"));
         assert!(s.contains("-qp 0"));
         assert!(!s.contains("scale="));

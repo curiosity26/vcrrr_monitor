@@ -25,6 +25,8 @@ use std::collections::HashMap;
 
 use zbus::zvariant::Value;
 
+use crate::audio::AudioSource;
+
 pub const BUS_NAME: &str = "org.vcrrr.Monitor1";
 pub const OBJECT_PATH: &str = "/org/vcrrr/Monitor1";
 
@@ -51,6 +53,8 @@ pub trait Monitor1 {
     /// Monitor resolution (`0, 0`: standard modes). Before `open` it applies
     /// at plug-in.
     fn set_resolution(&self, width: u32, height: u32) -> zbus::Result<()>;
+    /// Applications playing sound now: (application, binary, pid, media).
+    fn list_audio_streams(&self) -> zbus::Result<Vec<(String, String, u32, String)>>;
 
     /// A recording ended (stopped, last client gone, or failed: `error`).
     #[zbus(signal)]
@@ -88,6 +92,7 @@ pub struct StartOptions {
     lossless: Option<bool>,
     crf: Option<u32>,
     wait_for_content: Option<bool>,
+    audio: Option<AudioSource>,
 }
 
 impl StartOptions {
@@ -119,6 +124,14 @@ impl StartOptions {
         self
     }
 
+    /// Sound to record: [`AudioSource::System`] (the service's default),
+    /// [`AudioSource::None`], or [`AudioSource::Apps`] for only those
+    /// applications.
+    pub fn audio(mut self, source: AudioSource) -> Self {
+        self.audio = Some(source);
+        self
+    }
+
     /// The `a{sv}` for `start_recording`.
     pub fn into_dict(self) -> HashMap<&'static str, Value<'static>> {
         let mut m = HashMap::new();
@@ -133,6 +146,19 @@ impl StartOptions {
         }
         if let Some(v) = self.wait_for_content {
             m.insert("wait_for_content", Value::from(v));
+        }
+        match self.audio {
+            None => {}
+            Some(AudioSource::System) => {
+                m.insert("audio", Value::from("system"));
+            }
+            Some(AudioSource::None) => {
+                m.insert("audio", Value::from("none"));
+            }
+            Some(AudioSource::Apps(apps)) => {
+                m.insert("audio", Value::from("apps"));
+                m.insert("audio_apps", Value::from(apps));
+            }
         }
         m
     }
@@ -149,5 +175,9 @@ mod tests {
         assert_eq!(d["output"], Value::from("/v/a.mp4"));
         assert_eq!(d["crf"], Value::from(20u32));
         assert!(StartOptions::new().into_dict().is_empty());
+        let d = StartOptions::new().audio(AudioSource::Apps(vec!["firefox".into()])).into_dict();
+        assert_eq!(d["audio"], Value::from("apps"));
+        assert_eq!(d["audio_apps"], Value::from(vec!["firefox".to_string()]));
+        assert_eq!(StartOptions::new().audio(AudioSource::None).into_dict()["audio"], Value::from("none"));
     }
 }

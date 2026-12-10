@@ -29,6 +29,7 @@ use zbus::names::BusName;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Value};
 
+use vcrrr::audio::AudioSource;
 use vcrrr::client::{BUS_NAME, OBJECT_PATH};
 use vcrrr::encode::EncodeOptions;
 use vcrrr::record::{RecordOptions, Recording};
@@ -133,17 +134,28 @@ pub struct StartOptions {
     pub output: String,
     pub encode: EncodeOptions,
     pub wait_for_content: bool,
+    pub audio: AudioSource,
 }
 
 impl Default for StartOptions {
     fn default() -> Self {
-        Self { output: String::new(), encode: EncodeOptions::default(), wait_for_content: true }
+        Self {
+            output: String::new(),
+            encode: EncodeOptions::default(),
+            wait_for_content: true,
+            // The service records system sound unless told otherwise.
+            audio: AudioSource::System,
+        }
     }
 }
 
-/// Options: "output" (s), "lossless" (b), "crf" (u), "wait_for_content" (b).
+/// Options: "output" (s), "lossless" (b), "crf" (u), "wait_for_content"
+/// (b), "audio" (s: "system", "none" or "apps"), "audio_apps" (as: names
+/// to match; implies "apps").
 pub fn parse_options(opts: &HashMap<String, OwnedValue>) -> Result<StartOptions> {
     let mut o = StartOptions::default();
+    let mut mode: Option<String> = None;
+    let mut apps: Vec<String> = Vec::new();
     for (k, v) in opts {
         match (k.as_str(), &**v) {
             ("output", Value::Str(s)) => o.output = s.to_string(),
@@ -153,9 +165,26 @@ pub fn parse_options(opts: &HashMap<String, OwnedValue>) -> Result<StartOptions>
                 anyhow::ensure!(*n <= 51, "crf must be 0..=51, got {n}");
                 o.encode.crf = *n;
             }
+            ("audio", Value::Str(s)) => mode = Some(s.to_string()),
+            ("audio_apps", Value::Array(a)) => {
+                for item in a.iter() {
+                    match item {
+                        Value::Str(s) if !s.trim().is_empty() => apps.push(s.to_string()),
+                        other => anyhow::bail!("audio_apps: expected app names, got {other:?}"),
+                    }
+                }
+            }
             (k, v) => anyhow::bail!("unknown option or wrong type: {k} = {v:?}"),
         }
     }
+    o.audio = match (mode.as_deref(), apps.is_empty()) {
+        (None | Some("apps"), false) => AudioSource::Apps(apps),
+        (Some("apps"), true) => anyhow::bail!("audio \"apps\" needs audio_apps"),
+        (None | Some("system"), true) => AudioSource::System,
+        (Some("none"), true) => AudioSource::None,
+        (Some(m @ ("system" | "none")), false) => anyhow::bail!("audio \"{m}\" cannot be combined with audio_apps"),
+        (Some(m), _) => anyhow::bail!("audio must be \"system\", \"none\" or \"apps\", got \"{m}\""),
+    };
     Ok(o)
 }
 
@@ -415,7 +444,13 @@ impl Monitor {
         let dev = st.device.as_ref().expect("checked");
         dev.start().map_err(err_chain)?;
         let wait_until = st.connected_at.and_then(|t| content_deadline(opts.wait_for_content, t));
-        let rec_opts = RecordOptions { output: path.clone(), encode: enc, fps: info.fps, wait_for_content_until: wait_until };
+        let rec_opts = RecordOptions {
+            output: path.clone(),
+            encode: enc,
+            fps: info.fps,
+            wait_for_content_until: wait_until,
+            audio: opts.audio.clone(),
+        };
         let rec = match Recording::spawn(reader, rec_opts) {
             Ok(r) => r,
             Err(e) => {
@@ -449,6 +484,16 @@ impl Monitor {
         Ok((s.files, s.frames, s.repeated))
     }
 
+    /// Applications playing sound right now, to choose names for the
+    /// "audio_apps" option: (application name, binary, pid, media name).
+    async fn list_audio_streams(&self) -> fdo::Result<Vec<(String, String, u32, String)>> {
+        let streams = tokio::task::spawn_blocking(vcrrr::audio::list_streams)
+            .await
+            .map_err(failed)?
+            .map_err(err_chain)?;
+        Ok(streams.into_iter().map(|s| (s.application, s.binary, s.pid, s.media)).collect())
+    }
+
     /// Asks for a width x height monitor (0, 0: the standard modes). Before
     /// Open() it applies when the monitor is plugged in; while plugged in,
     /// the compositor is told to re-read the modes. Cleared at unplug.
@@ -471,6 +516,9 @@ impl Monitor {
             return Err(failed("not recording, or already paused"));
         }
         st.device.as_ref().expect("recording implies device").pause().map_err(err_chain)?;
+        if let Some(rec) = &st.recording {
+            rec.set_paused(true);
+        }
         st.paused = true;
         self.mark_changed();
         Ok(())
@@ -482,6 +530,9 @@ impl Monitor {
             return Err(failed("not paused"));
         }
         st.device.as_ref().expect("paused implies device").resume().map_err(err_chain)?;
+        if let Some(rec) = &st.recording {
+            rec.set_paused(false);
+        }
         st.paused = false;
         self.mark_changed();
         Ok(())
@@ -614,6 +665,24 @@ mod tests {
         assert_eq!(output_path("/x/clip", &lossless, t).unwrap(), PathBuf::from("/x/clip.mkv"));
         assert_eq!(output_path("/x/clip.mov", &lossless, t).unwrap(), PathBuf::from("/x/clip.mov"));
         assert!(output_path("rel.mp4", &lossless, t).is_err());
+    }
+
+    fn dict(pairs: &[(&str, Value<'_>)]) -> HashMap<String, OwnedValue> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.try_to_owned().unwrap())).collect()
+    }
+
+    #[test]
+    fn audio_options() {
+        assert_eq!(parse_options(&dict(&[])).unwrap().audio, AudioSource::System);
+        assert_eq!(parse_options(&dict(&[("audio", Value::from("none"))])).unwrap().audio, AudioSource::None);
+        let apps = Value::from(vec!["firefox".to_string(), "mpv".to_string()]);
+        assert_eq!(
+            parse_options(&dict(&[("audio_apps", apps.try_clone().unwrap())])).unwrap().audio,
+            AudioSource::Apps(vec!["firefox".into(), "mpv".into()])
+        );
+        assert!(parse_options(&dict(&[("audio", Value::from("none")), ("audio_apps", apps)])).is_err());
+        assert!(parse_options(&dict(&[("audio", Value::from("apps"))])).is_err());
+        assert!(parse_options(&dict(&[("audio", Value::from("loud"))])).is_err());
     }
 
     #[test]

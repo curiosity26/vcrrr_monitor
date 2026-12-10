@@ -39,6 +39,10 @@ pub enum Error {
     #[error("ffmpeg: {0}")]
     Encoder(String),
 
+    /// Audio capture (PipeWire) could not be started or read.
+    #[error("audio: {0}")]
+    Audio(String),
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 

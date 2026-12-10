@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
+use vcrrr::audio::AudioSource;
 use vcrrr::client::{Monitor1Proxy, StartOptions};
 
 #[derive(Parser)]
@@ -61,6 +62,13 @@ enum Cmd {
         /// Monitor resolution if this plugs it in, e.g. 1366x768.
         #[arg(long, value_parser = parse_size)]
         size: Option<(u32, u32)>,
+        /// Sound: "system" (everything you hear, the default) or "none".
+        #[arg(long, default_value = "system", value_parser = ["system", "none"])]
+        audio: String,
+        /// Record sound from this application only (repeatable); matches the
+        /// name or binary shown by `audio-apps`, e.g. --audio-app firefox.
+        #[arg(long = "audio-app", value_name = "NAME", conflicts_with = "audio")]
+        audio_apps: Vec<String>,
     },
     /// Pause the current recording.
     Pause,
@@ -72,6 +80,8 @@ enum Cmd {
     Info,
     /// Print property changes and RecordingStopped signals until Ctrl-C.
     Watch,
+    /// List the applications playing sound now (names for --audio-app).
+    AudioApps,
 }
 
 async fn proxy() -> Result<(zbus::Connection, Monitor1Proxy<'static>)> {
@@ -89,16 +99,19 @@ fn secs(s: f64) -> Result<Duration> {
     Duration::try_from_secs_f64(s).context("invalid number of seconds")
 }
 
-async fn record(
-    p: &Monitor1Proxy<'_>,
+struct RecordArgs {
     output: Option<PathBuf>,
     lossless: bool,
     crf: u32,
     duration: Option<f64>,
     delay: f64,
     no_wait: bool,
-) -> Result<()> {
-    let mut opts = StartOptions::new().lossless(lossless).crf(crf).wait_for_content(!no_wait);
+    audio: AudioSource,
+}
+
+async fn record(p: &Monitor1Proxy<'_>, args: RecordArgs) -> Result<()> {
+    let RecordArgs { output, lossless, crf, duration, delay, no_wait, audio } = args;
+    let mut opts = StartOptions::new().lossless(lossless).crf(crf).wait_for_content(!no_wait).audio(audio);
     if let Some(o) = output {
         let abs = std::path::absolute(&o).with_context(|| format!("resolving {}", o.display()))?;
         opts = opts.output(abs.to_string_lossy().into_owned());
@@ -262,11 +275,31 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Mirror => mirror_cmd(&conn, &p).await?,
-        Cmd::Record { output, lossless, crf, duration, delay, no_wait, size } => {
+        Cmd::Record { output, lossless, crf, duration, delay, no_wait, size, audio, audio_apps } => {
             if let Some((w, h)) = size {
                 p.set_resolution(w, h).await?;
             }
-            record(&p, output, lossless, crf, duration, delay, no_wait).await?
+            let audio = if !audio_apps.is_empty() {
+                AudioSource::Apps(audio_apps)
+            } else if audio == "none" {
+                AudioSource::None
+            } else {
+                AudioSource::System
+            };
+            let opts = RecordArgs { output, lossless, crf, duration, delay, no_wait, audio };
+            record(&p, opts).await?
+        }
+        Cmd::AudioApps => {
+            let streams = p.list_audio_streams().await?;
+            if streams.is_empty() {
+                eprintln!("no application is playing sound right now");
+            }
+            println!("{:<24} {:<20} {:<8} PLAYING", "NAME", "BINARY", "PID");
+            for (app, binary, pid, media) in streams {
+                let dash = |s: String| if s.is_empty() { "-".to_string() } else { s };
+                let pid = if pid == 0 { "-".to_string() } else { pid.to_string() };
+                println!("{:<24} {:<20} {pid:<8} {media}", dash(app), dash(binary));
+            }
         }
         Cmd::Pause => p.pause_recording().await?,
         Cmd::Resume => p.resume_recording().await?,

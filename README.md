@@ -9,7 +9,8 @@ Everything shown on it is captured at a steady 30 fps, bit-exact, and handed
 to userspace through `/dev/vcrrr_monitor`.
 
 `vcrrr-daemon` is the recorder: an on-demand D-Bus service (and CLI) that
-plugs the monitor in, records it to H.264 video live, and unplugs it again.
+plugs the monitor in, records it to H.264 video live, with all system sound
+or only chosen applications' sound, and unplugs it again.
 Apps can drive it over D-Bus, or use the `vcrrr` Rust library, which
 covers the device, in-process recording and the D-Bus client.
 
@@ -25,7 +26,8 @@ vcrrr-daemon mirror                                  # mirror the main display o
 - Kernel headers for the running kernel (`linux-headers-$(uname -r)`) and a
   compiler (`build-essential`).
 - For the recorder: Rust 1.89+ (from `rustup`; distro packages are often
-  older), and `ffmpeg` with libx264.
+  older), `ffmpeg` with libx264, and PipeWire's command-line tools
+  (`pipewire-bin`: `pw-record`, `pw-dump`, `pw-link`) for sound.
 - `dkms` if you want the module rebuilt on kernel updates and, with Secure
   Boot on, signed so it can load.
 - `mirror` needs GNOME (it uses Mutter's display-config D-Bus API).
@@ -116,6 +118,8 @@ sudo make uninstall
 ```sh
 vcrrr-daemon monitor [--size 2560x1440]   # plug the monitor in until Ctrl-C
 vcrrr-daemon record [-o FILE] [--lossless] [--crf N] [--duration S] [--delay S] [--size WxH] [--no-wait]
+                    [--audio system|none] [--audio-app NAME ...]
+vcrrr-daemon audio-apps                   # applications playing sound now (names for --audio-app)
 vcrrr-daemon pause | resume | stop        # control the current recording from anywhere
 vcrrr-daemon mirror                       # mirror the main display at its own resolution (GNOME)
 vcrrr-daemon info                         # status
@@ -127,6 +131,11 @@ vcrrr-daemon watch                        # print status changes as they happen
   H.264 in MKV.
 - The video is constant 30 fps and real-time: missed frames are filled,
   pauses are left out.
+- Sound: everything you hear by default (AAC 192k; FLAC with
+  `--lossless`). `--audio-app firefox` (repeatable) records only those
+  applications, matched by the name or binary `audio-apps` shows, so
+  notification sounds and other apps stay out; streams the app opens
+  later are picked up too. `--audio none` for a silent video.
 - `record` starts at the first non-black frame after the monitor is
   plugged in (GNOME shows black for a second or two); `--no-wait` turns
   that off.

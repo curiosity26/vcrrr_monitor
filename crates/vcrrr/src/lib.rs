@@ -15,7 +15,9 @@
 //!   capturing, and read raw XRGB8888 frames zero-copy from the kernel's
 //!   ring. [`uapi`] has the raw kernel ABI.
 //!
-//! [`mirror`] (GNOME only) mirrors the main display onto the monitor.
+//! [`audio`] captures system or per-application sound from PipeWire, which
+//! the recorder muxes into the video. [`mirror`] (GNOME only) mirrors the
+//! main display onto the monitor.
 //!
 //! Reading frames directly:
 //!
@@ -41,6 +43,7 @@
 //! Features: `client` (default) enables [`client`] and [`mirror`] (zbus on
 //! tokio). Without it the crate has no async dependencies.
 
+pub mod audio;
 pub mod device;
 pub mod encode;
 pub mod error;

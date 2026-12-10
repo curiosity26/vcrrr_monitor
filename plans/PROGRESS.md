@@ -357,3 +357,27 @@ Also: `prlctl exec` round-trips are expensive. Batch queries into single shell i
 - Checks: clippy -D warnings with and without `client`, 17 + 4 unit tests,
   3 compiled doc examples, `cargo doc` with -D warnings (also in CI).
 
+---
+
+## 2026-12-10 — Sound
+
+- `vcrrr::audio`: PipeWire capture through `pw-record` (raw 48 kHz s16le).
+  System mode records the default sink's monitor; app mode runs an
+  unconnected capture stream and links it, by port id, to the playback
+  streams whose application name or binary matches, re-checking the graph
+  (`pw-dump`) every 250 ms. Proven first with two tones: the unchosen one
+  measured -54 dB (filter leakage) against -24 dB for the chosen one.
+- The recorder muxes it live (ffmpeg fd 3; AAC 192k, or FLAC when
+  lossless). An audio thread paces it by the clock: silence fills gaps
+  (PipeWire sends nothing while nothing plays), paused time is dropped,
+  each segment restarts the clock. Writes are non-blocking in 4 KiB
+  (PIPE_BUF) chunks, keeping samples whole and never blocking the lock the
+  recorder needs; partial reads are carried to keep 4-byte alignment.
+- Bug found by the e2e test: ffmpeg probed the raw audio input for ~5 s
+  before reading video, so the video pipe stalled and 146 of 151 frames
+  were repeats. `-probesize 32 -analyzeduration 0` fixed it (0 repeats).
+- Verified in the GNOME session (tones as apps): system has both tones;
+  --audio-app ToneA has 440 Hz only; none has no track; an app not playing
+  gives a silent track of the right length; a 2 s pause leaves 4 s of both;
+  lossless has FLAC. Audio and video lengths agree within ~0.1 s.
+
