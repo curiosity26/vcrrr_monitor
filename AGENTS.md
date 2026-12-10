@@ -180,6 +180,10 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
   reads in place and pipes to ffmpeg through a 1 MiB pipe: 13% -> ~10% of
   a core at 4K30, no 2 x 33 MB frame buffers
 
+- Mirror test ✅: main display mirrored to the virtual monitor at 1080p,
+  30 s recorded with a user clicking around: 901 frames, 0 repeated,
+  matches the screen (see PROGRESS 2026-12-10)
+
 ## Next Steps
 1. SET_MODE: let the daemon pick the monitor's resolution (e.g. to match
    the main display for mirroring)

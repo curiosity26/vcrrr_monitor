@@ -302,3 +302,21 @@ Also: `prlctl exec` round-trips are expensive. Batch queries into single shell i
   pinned slot byte-identical for 400 ms while 12 frames were captured
   around it, old mapping readable after DISCONNECT.
 
+---
+
+## 2026-12-10 — Mirror test with a person at the keyboard
+
+- Mirrored the main display onto the virtual monitor (one logical monitor,
+  `gdctl set --logical-monitor --primary --monitor Virtual-1 --mode
+  1920x1080@60.000 --monitor Virtual-17 --mode 1920x1080@29.976`; Mutter
+  mirrors monitors of the same size at different refresh rates), held the
+  monitor with `systemd-run --user ... vcrrr-daemon monitor`, and recorded
+  30 s while the user clicked around a browser.
+- Result: 901 frames / 30.03 s, 0 repeated, 1920x1080 H.264 BT.709, 7.0 MB;
+  every interaction is in it. The user confirmed it matches the screen.
+  (A streaming video's picture was black on the real screen too: Parallels
+  does not play that service's protected video; not a capture issue.)
+- After unplugging, Parallels no longer offered the old main display mode
+  (1504x1046): its resolution follows the VM window, so restoring an exact
+  mode can fail; it came back as 1728x972.
+
