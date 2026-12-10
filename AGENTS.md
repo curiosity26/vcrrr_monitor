@@ -164,6 +164,10 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
 - Daemon notifications ✅: PropertiesChanged for every property,
   RecordingStopped(files, frames, repeated, error); `vcrrr-daemon watch`
 
+- PRIME import refused for foreign dma-bufs ✅: GNOME zero-copied frames
+  rendered on virtio-gpu into our device, and their CPU view is stale
+  (captured black). Mutter now logs "Zero-copy disabled ... import failed"
+  and copies into our shmem buffers; 0 black frames in 361
 - Content wait ✅: within 10 s of plug-in a recording drops GNOME's black
   placeholder frames and starts at the first non-black frame
   (wait_for_content, default on; WaitingForContent property)

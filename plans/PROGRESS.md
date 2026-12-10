@@ -251,3 +251,31 @@ Also: `prlctl exec` round-trips are expensive. Batch queries into single shell i
 |----------|--------|-----------|
 | Frame timing | Tick timestamps + DISCONT, output stays CFR | The source is a fixed 30 Hz grid, so VFR gains nothing; timestamps reveal kernel-skipped ticks that seq cannot, and DISCONT keeps pauses out. |
 | Counter notifications | Published at most once a second | FramesWritten changes 30×/s; per-frame PropertiesChanged would flood the bus. |
+
+---
+
+## 2026-12-10 — Black frames: refuse foreign PRIME imports
+
+### What Happened
+
+- Recordings went black a few seconds in. Tracing the plane's fb each second
+  against the recording's luma: GNOME double-buffers between two
+  framebuffers that were PRIME-imported from virtio-gpu (debugfs
+  `imported=yes`); one read as content, the other as black. virtio-gpu
+  renders on the host, so a CPU read of its dma-buf is stale.
+- The driver's gem_prime_import now accepts only our own buffers coming back
+  and refuses foreign dma-bufs (-EOPNOTSUPP). Mutter's zero-copy import
+  fails once and it falls back for good to copying each frame into our shmem
+  dumb buffers (COPY_MODE_PRIMARY).
+- Verified in the GNOME session: 12 s recording, 0 black frames of 361,
+  0 repeats; ioctl and capture tests pass; no kernel warnings.
+- The content-wait (recordings start at the first non-black frame after
+  plug-in) went in just before; it is still needed for GNOME's black
+  placeholder right after plug-in.
+
+### Decisions Log Addendum
+
+| Decision | Choice | Rationale |
+|----------|--------|-----------|
+| PRIME import | Own buffers only | Capture is a CPU read; another GPU's buffer has no reliable CPU view. Costs the compositor a copy per frame, which it was going to need for correct capture anyway. |
+

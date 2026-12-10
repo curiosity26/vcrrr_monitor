@@ -29,6 +29,7 @@
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_prime.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_vblank_helper.h>
@@ -279,10 +280,28 @@ static const struct drm_crtc_funcs vcrrr_crtc_funcs = {
  * drm_stub_open() fails every open with -ENODEV. */
 DEFINE_DRM_GEM_FOPS(vcrrr_drm_fops);
 
+/*
+ * PRIME import: only our own buffers coming back (self-import). Capture
+ * reads framebuffers with the CPU, and a buffer another GPU rendered can
+ * have a stale CPU view: virtio-gpu renders on the host, and frames GNOME
+ * zero-copied from it read as black. Refusing foreign dma-bufs makes the
+ * compositor copy each frame into our own (shmem) buffers instead; Mutter
+ * falls back to its "primary GPU copy" mode on the first failed import.
+ */
+static struct drm_gem_object *vcrrr_gem_prime_import(struct drm_device *dev,
+						     struct dma_buf *dma_buf)
+{
+	if (drm_gem_is_prime_exported_dma_buf(dev, dma_buf))
+		return drm_gem_shmem_prime_import_no_map(dev, dma_buf);
+	return ERR_PTR(-EOPNOTSUPP);
+}
+
 static const struct drm_driver vcrrr_drm_driver = {
 	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
-	/* shmem-backed GEM: dumb buffers live in system memory (see ARCHITECTURE). */
-	DRM_GEM_SHMEM_DRIVER_OPS,
+	/* shmem-backed GEM: dumb buffers live in system memory (see ARCHITECTURE).
+	 * DRM_GEM_SHMEM_DRIVER_OPS, except for the import hook. */
+	.gem_prime_import = vcrrr_gem_prime_import,
+	.dumb_create = drm_gem_shmem_dumb_create,
 	.fops = &vcrrr_drm_fops,
 
 	.name = DRIVER_NAME,
