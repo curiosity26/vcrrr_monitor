@@ -50,6 +50,10 @@ enum Cmd {
         /// e.g. to move windows onto it.
         #[arg(long, default_value_t = 0.0)]
         delay: f64,
+        /// Record from the first frame, even the compositor's black
+        /// placeholder right after plug-in.
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Pause the current recording.
     Pause,
@@ -93,6 +97,8 @@ trait Monitor1 {
     fn frames_written(&self) -> zbus::Result<u64>;
     #[zbus(property)]
     fn frames_repeated(&self) -> zbus::Result<u64>;
+    #[zbus(property)]
+    fn waiting_for_content(&self) -> zbus::Result<bool>;
 }
 
 async fn proxy() -> Result<(zbus::Connection, Monitor1Proxy<'static>)> {
@@ -117,6 +123,7 @@ async fn record(
     crf: u32,
     duration: Option<f64>,
     delay: f64,
+    no_wait: bool,
 ) -> Result<()> {
     let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
     if let Some(o) = output {
@@ -125,6 +132,7 @@ async fn record(
     }
     opts.insert("lossless", Value::from(lossless));
     opts.insert("crf", Value::from(crf));
+    opts.insert("wait_for_content", Value::from(!no_wait));
 
     // Subscribe before starting, so a quick failure is not missed.
     let mut stopped = p.receive_recording_stopped().await?;
@@ -179,7 +187,13 @@ async fn info(p: &Monitor1Proxy<'_>) -> Result<()> {
         println!(
             "Recording:  {}{} ({} frames, {} repeated)",
             p.output_file().await?,
-            if p.paused().await? { " [paused]" } else { "" },
+            if p.paused().await? {
+                " [paused]"
+            } else if p.waiting_for_content().await? {
+                " [waiting for the monitor to show content]"
+            } else {
+                ""
+            },
             p.frames_written().await?,
             p.frames_repeated().await?
         );
@@ -242,8 +256,8 @@ async fn main() -> Result<()> {
                 println!("{f}");
             }
         }
-        Cmd::Record { output, lossless, crf, duration, delay } => {
-            record(&p, output, lossless, crf, duration, delay).await?
+        Cmd::Record { output, lossless, crf, duration, delay, no_wait } => {
+            record(&p, output, lossless, crf, duration, delay, no_wait).await?
         }
         Cmd::Pause => p.pause_recording().await?,
         Cmd::Resume => p.resume_recording().await?,

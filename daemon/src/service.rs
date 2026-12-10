@@ -38,6 +38,9 @@ pub const OBJECT_PATH: &str = "/org/vcrrr/Monitor1";
 pub const IDLE_EXIT: Duration = Duration::from_secs(10);
 /// How long StartRecording waits for the compositor to show something.
 const SCANOUT_WAIT: Duration = Duration::from_secs(10);
+/// How long after plug-in black frames are taken for the compositor's
+/// placeholder rather than content.
+const CONTENT_WAIT: Duration = Duration::from_secs(10);
 
 /// A finished recording, as reported by RecordingStopped.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,6 +56,8 @@ pub struct Stopped {
 struct State {
     /// Open while any client holds the monitor; owns the CONNECT.
     device: Option<Device>,
+    /// When the monitor was plugged in (CONNECT).
+    connected_at: Option<Instant>,
     /// Open() count per client (unique bus name).
     clients: HashMap<String, u32>,
     recording: Option<Recording>,
@@ -79,6 +84,7 @@ pub struct Snapshot {
     pub output_file: String,
     pub frames_written: u64,
     pub frames_repeated: u64,
+    pub waiting_for_content: bool,
 }
 
 #[derive(Clone)]
@@ -119,22 +125,44 @@ pub fn output_path(requested: &str, opts: &EncodeOptions, now: SystemTime) -> Re
     Ok(if p.extension().is_none() { p.with_extension(opts.extension()) } else { p })
 }
 
-/// Options: "output" (s), "lossless" (b), "crf" (u).
-pub fn parse_options(opts: &HashMap<String, OwnedValue>) -> Result<(String, EncodeOptions)> {
-    let mut out = String::new();
-    let mut enc = EncodeOptions::default();
+/// StartRecording options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartOptions {
+    pub output: String,
+    pub encode: EncodeOptions,
+    pub wait_for_content: bool,
+}
+
+impl Default for StartOptions {
+    fn default() -> Self {
+        Self { output: String::new(), encode: EncodeOptions::default(), wait_for_content: true }
+    }
+}
+
+/// Options: "output" (s), "lossless" (b), "crf" (u), "wait_for_content" (b).
+pub fn parse_options(opts: &HashMap<String, OwnedValue>) -> Result<StartOptions> {
+    let mut o = StartOptions::default();
     for (k, v) in opts {
         match (k.as_str(), &**v) {
-            ("output", Value::Str(s)) => out = s.to_string(),
-            ("lossless", Value::Bool(b)) => enc.lossless = *b,
+            ("output", Value::Str(s)) => o.output = s.to_string(),
+            ("lossless", Value::Bool(b)) => o.encode.lossless = *b,
+            ("wait_for_content", Value::Bool(b)) => o.wait_for_content = *b,
             ("crf", Value::U32(n)) => {
                 anyhow::ensure!(*n <= 51, "crf must be 0..=51, got {n}");
-                enc.crf = *n;
+                o.encode.crf = *n;
             }
             (k, v) => anyhow::bail!("unknown option or wrong type: {k} = {v:?}"),
         }
     }
-    Ok((out, enc))
+    Ok(o)
+}
+
+/// Until when a new recording drops leading black frames: the compositor
+/// shows black on a freshly plugged-in monitor (~1-2 s, longer right after
+/// login). Past CONTENT_WAIT after plug-in, black is real content.
+pub fn content_deadline(wait: bool, connected_at: Instant) -> Option<Instant> {
+    let deadline = connected_at + CONTENT_WAIT;
+    (wait && Instant::now() < deadline).then_some(deadline)
 }
 
 impl Monitor {
@@ -171,6 +199,7 @@ impl Monitor {
             log::info!("last client gone: unplugging the monitor");
             let _ = dev.disconnect();
         }
+        st.connected_at = None;
         st.last_busy = Some(Instant::now());
         stopped
     }
@@ -222,6 +251,7 @@ impl Monitor {
             output_file: rec.map(|r| r.base_path.to_string_lossy().into_owned()).unwrap_or_default(),
             frames_written: rec.map_or(0, |r| r.stats.frames_written.load(Ordering::Relaxed)),
             frames_repeated: rec.map_or(0, |r| r.stats.frames_repeated.load(Ordering::Relaxed)),
+            waiting_for_content: rec.is_some_and(|r| r.stats.waiting_for_content.load(Ordering::Relaxed)),
         }
     }
 
@@ -255,6 +285,9 @@ impl Monitor {
         }
         if now.frames_repeated != last.frames_repeated {
             self.frames_repeated_changed(em).await?;
+        }
+        if now.waiting_for_content != last.waiting_for_content {
+            self.waiting_for_content_changed(em).await?;
         }
         *last = now;
         for s in stopped {
@@ -315,6 +348,7 @@ impl Monitor {
             dev.connect().map_err(err_chain)?;
             log::info!("monitor plugged in for {client}");
             st.device = Some(dev);
+            st.connected_at = Some(Instant::now());
         }
         *st.clients.entry(client).or_default() += 1;
         self.mark_changed();
@@ -329,11 +363,15 @@ impl Monitor {
 
     /// Starts recording what the monitor shows. Waits (up to 10 s) for the
     /// compositor to put something on it. Options: "output" (s, absolute
-    /// path; default ~/Videos/vcrrr-<time>.mp4), "lossless" (b), "crf" (u).
-    /// Returns the output file.
+    /// path; default ~/Videos/vcrrr-<time>.mp4), "lossless" (b), "crf" (u),
+    /// "wait_for_content" (b, default true: within 10 s of plug-in, the
+    /// recording starts at the first non-black frame; see
+    /// WaitingForContent). Returns the output file, which is created when
+    /// the recording actually starts.
     async fn start_recording(&self, options: HashMap<String, OwnedValue>) -> fdo::Result<String> {
-        let (requested, enc) = parse_options(&options).map_err(err_chain)?;
-        let path = output_path(&requested, &enc, SystemTime::now()).map_err(err_chain)?;
+        let opts = parse_options(&options).map_err(err_chain)?;
+        let enc = opts.encode;
+        let path = output_path(&opts.output, &enc, SystemTime::now()).map_err(err_chain)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| failed(format!("creating {}: {e}", dir.display())))?;
         }
@@ -364,7 +402,8 @@ impl Monitor {
         let reader = Device::open(&self.device_path, false).map_err(err_chain)?;
         let dev = st.device.as_ref().expect("checked");
         dev.start().map_err(err_chain)?;
-        let rec = match Recording::spawn(reader, enc, info.fps, info.max_frame_size, path.clone()) {
+        let wait_until = st.connected_at.and_then(|t| content_deadline(opts.wait_for_content, t));
+        let rec = match Recording::spawn(reader, enc, info.fps, info.max_frame_size, path.clone(), wait_until) {
             Ok(r) => r,
             Err(e) => {
                 let _ = dev.stop();
@@ -473,6 +512,13 @@ impl Monitor {
     async fn frames_repeated(&self) -> u64 {
         self.snapshot().await.frames_repeated
     }
+
+    /// Recording, but still dropping the compositor's black placeholder
+    /// frames: nothing written yet.
+    #[zbus(property)]
+    async fn waiting_for_content(&self) -> bool {
+        self.snapshot().await.waiting_for_content
+    }
 }
 
 /// Runs the service until it has been idle for IDLE_EXIT or is signalled.
@@ -536,14 +582,28 @@ mod tests {
     }
 
     #[test]
+    fn content_wait_only_right_after_plug_in() {
+        let now = Instant::now();
+        assert!(content_deadline(true, now).is_some());
+        assert!(content_deadline(false, now).is_none());
+        let long_ago = now.checked_sub(CONTENT_WAIT + Duration::from_secs(1));
+        if let Some(t) = long_ago {
+            assert!(content_deadline(true, t).is_none());
+        }
+    }
+
+    #[test]
     fn options_parse_and_validate() {
         let mut m: HashMap<String, OwnedValue> = HashMap::new();
         m.insert("lossless".into(), OwnedValue::from(true));
         m.insert("crf".into(), OwnedValue::from(20u32));
         m.insert("output".into(), Value::from("/tmp/a.mkv").try_into().unwrap());
-        let (out, enc) = parse_options(&m).unwrap();
-        assert_eq!(out, "/tmp/a.mkv");
-        assert_eq!(enc, EncodeOptions { lossless: true, crf: 20 });
+        let o = parse_options(&m).unwrap();
+        assert_eq!(o.output, "/tmp/a.mkv");
+        assert_eq!(o.encode, EncodeOptions { lossless: true, crf: 20 });
+        assert!(o.wait_for_content, "waits for content by default");
+        m.insert("wait_for_content".into(), OwnedValue::from(false));
+        assert!(!parse_options(&m).unwrap().wait_for_content);
 
         m.insert("crf".into(), OwnedValue::from(99u32));
         assert!(parse_options(&m).is_err());

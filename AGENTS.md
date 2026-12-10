@@ -164,13 +164,11 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
 - Daemon notifications ✅: PropertiesChanged for every property,
   RecordingStopped(files, frames, repeated, error); `vcrrr-daemon watch`
 
-- GNOME shows black on a freshly plugged-in monitor for ~1-2 s (longer on
-  the first connect after login, while the 4K wallpaper loads): a recording
-  started at once begins black; `--delay` or a held `monitor` avoids it
+- Content wait ✅: within 10 s of plug-in a recording drops GNOME's black
+  placeholder frames and starts at the first non-black frame
+  (wait_for_content, default on; WaitingForContent property)
 
 ## Next Steps
-1. Optionally: StartRecording waits until the monitor shows non-black
-   content (or an option for it)
-2. A systemd user unit as an alternative to plain D-Bus activation
-3. Capture cost: the 4K copy runs once in the kernel and once more in
+1. A systemd user unit as an alternative to plain D-Bus activation
+2. Capture cost: the 4K copy runs once in the kernel and once more in
    read(); an mmap'ed ring would save one 33 MB copy per frame

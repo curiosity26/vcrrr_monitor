@@ -2,9 +2,10 @@
 //! encoder, keeping the output's timing real-time when frames are dropped.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 
@@ -59,12 +60,36 @@ impl Timeline {
     }
 }
 
+/// A sampled pixel whose B, G and R are all at most this counts as black.
+const BLACK_MAX: u8 = 8;
+
+/// True if every pixel of a 64x36 sample grid is black. Compositors fill a
+/// freshly plugged-in monitor with exact black until their first real frame.
+pub fn is_black(pixels: &[u8], width: u32, height: u32, stride: u32) -> bool {
+    let (w, h, stride) = (width as usize, height as usize, stride as usize);
+    if w == 0 || h == 0 {
+        return true;
+    }
+    (0..36).all(|sy| {
+        let y = sy * h / 36;
+        (0..64).all(|sx| {
+            let o = y * stride + (sx * w / 64) * 4;
+            // XRGB8888 little-endian: B, G, R, X.
+            pixels.get(o..o + 3).is_none_or(|p| p.iter().all(|&c| c <= BLACK_MAX))
+        })
+    })
+}
+
 #[derive(Default)]
 pub struct Stats {
     /// Frames written to the output, repeats included.
     pub frames_written: AtomicU64,
     /// Of those, repeats standing in for frames we missed.
     pub frames_repeated: AtomicU64,
+    /// Leading black frames dropped while waiting for content.
+    pub frames_skipped: AtomicU64,
+    /// Still dropping leading black frames (nothing written yet).
+    pub waiting_for_content: AtomicBool,
 }
 
 pub struct Summary {
@@ -85,13 +110,25 @@ impl Recording {
     /// ioctl (so it starts at the recording's first frame) but call this
     /// only after START succeeded: before START, read() reports EOF and the
     /// thread would end at once.
-    pub fn spawn(reader: Device, opts: EncodeOptions, fps: u32, max_frame: u32, base_path: PathBuf) -> Result<Self> {
+    ///
+    /// With `wait_for_content_until`, leading all-black frames are dropped
+    /// until the first frame with content or that deadline, whichever comes
+    /// first: the recording then starts there.
+    pub fn spawn(
+        reader: Device,
+        opts: EncodeOptions,
+        fps: u32,
+        max_frame: u32,
+        base_path: PathBuf,
+        wait_for_content_until: Option<Instant>,
+    ) -> Result<Self> {
         let stats = Arc::new(Stats::default());
+        stats.waiting_for_content.store(wait_for_content_until.is_some(), Ordering::Relaxed);
         let files: SharedPaths = Default::default();
         let (st, fl, bp) = (stats.clone(), files.clone(), base_path.clone());
         let thread = std::thread::Builder::new()
             .name("vcrrr-recorder".into())
-            .spawn(move || run(reader, opts, fps, max_frame as usize, &bp, &st, &fl))
+            .spawn(move || run(reader, opts, fps, max_frame as usize, &bp, &st, &fl, wait_for_content_until))
             .context("starting recorder thread")?;
         Ok(Self { thread: Some(thread), stats, files, base_path })
     }
@@ -120,6 +157,7 @@ impl Recording {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     dev: Device,
     opts: EncodeOptions,
@@ -128,6 +166,7 @@ fn run(
     base: &Path,
     stats: &Stats,
     files: &SharedPaths,
+    mut wait_until: Option<Instant>,
 ) -> Result<()> {
     let mut cur = vec![0u8; FRAME_HEADER_SIZE + max_frame];
     let mut prev = vec![0u8; FRAME_HEADER_SIZE + max_frame];
@@ -138,6 +177,20 @@ fn run(
     let result = (|| -> Result<()> {
         while let Some(hdr) = dev.read_frame(&mut cur)? {
             let px = FRAME_HEADER_SIZE..FRAME_HEADER_SIZE + hdr.pixel_bytes();
+
+            if let Some(deadline) = wait_until {
+                if Instant::now() < deadline && is_black(&cur[px.clone()], hdr.width, hdr.height, hdr.stride) {
+                    stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let skipped = stats.frames_skipped.load(Ordering::Relaxed);
+                if Instant::now() >= deadline {
+                    log::warn!("monitor still black at the content deadline: recording anyway");
+                }
+                log::info!("recording starts after {skipped} black frame(s)");
+                wait_until = None;
+                stats.waiting_for_content.store(false, Ordering::Relaxed);
+            }
 
             // Resolution changed (or first frame): new output file.
             if enc.as_ref().is_none_or(|e| e.width != hdr.width || e.height != hdr.height) {
@@ -185,6 +238,24 @@ mod tests {
     use super::*;
 
     const P: u64 = 33_333_333; // 30 fps
+
+    fn frame(w: u32, h: u32, fill: [u8; 4]) -> Vec<u8> {
+        fill.iter().copied().cycle().take((w * h * 4) as usize).collect()
+    }
+
+    #[test]
+    fn black_detection() {
+        let (w, h) = (640, 360);
+        assert!(is_black(&frame(w, h, [0, 0, 0, 0]), w, h, w * 4));
+        // X byte is ignored; near-black still counts as black.
+        assert!(is_black(&frame(w, h, [3, 5, 8, 0xff]), w, h, w * 4));
+        assert!(!is_black(&frame(w, h, [0, 0, 40, 0]), w, h, w * 4));
+        // One bright region (where a sample lands) is content.
+        let mut f = frame(w, h, [0, 0, 0, 0]);
+        let o = (180 * w as usize + 320) * 4;
+        f[o..o + 3].copy_from_slice(&[200, 200, 200]);
+        assert!(!is_black(&f, w, h, w * 4));
+    }
 
     #[test]
     fn consecutive_ticks_need_no_repeats() {

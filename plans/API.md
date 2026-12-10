@@ -220,7 +220,7 @@ file: `daemon/data/org.vcrrr.Monitor1.service.in`.
 |--------|-----------|---------|
 | `Open` | `() -> ()` | Plug the monitor in (if not already) and hold it for the caller. Counted per caller; a caller that leaves the bus is released automatically. |
 | `Close` | `() -> as` | Release one `Open`. When the last hold goes, a running recording is stopped (its files returned) and the monitor unplugged. |
-| `StartRecording` | `a{sv} -> s` | Start recording; returns the output file. Needs the monitor open. Waits up to 10 s for the compositor to show something on the monitor. Options: `output` (s, absolute path; default `~/Videos/vcrrr-<unix time>.mp4`/`.mkv`, extension added if missing), `lossless` (b), `crf` (u, 0-51). |
+| `StartRecording` | `a{sv} -> s` | Start recording; returns the output file (created when the recording actually starts). Needs the monitor open. Waits up to 10 s for the compositor to show something on the monitor. Options: `output` (s, absolute path; default `~/Videos/vcrrr-<unix time>.mp4`/`.mkv`, extension added if missing), `lossless` (b), `crf` (u, 0-51), `wait_for_content` (b, default true, see below). |
 | `StopRecording` | `() -> (as, t, t)` | Stop and finalize. Returns the files, frames written, and how many of those are repeats of missed frames. |
 | `PauseRecording` / `ResumeRecording` | `() -> ()` | Paused time is not in the output. |
 
@@ -229,9 +229,19 @@ One recording at a time; any client may control it. Errors are
 an error if the recorder failed (the files are in the message and in
 `RecordingStopped`).
 
+**Waiting for content.** A compositor fills a freshly plugged-in monitor
+with black for a second or two (longer right after login) before its first
+real frame. With `wait_for_content` (the default), a recording started
+within 10 s of plug-in drops leading all-black frames and starts at the
+first frame with content (or at the 10 s mark if it stays black). Past
+10 s after plug-in, black is taken as real content and recorded at once.
+`WaitingForContent` is true while frames are being dropped. CLI:
+`record --no-wait` turns it off.
+
 Properties (read-only), all emitting `PropertiesChanged`: `Connected` (b),
 `Recording` (b), `Paused` (b), `Clients` (u), `Resolution` (s, `"3840x2160"`
-or `""`), `OutputFile` (s), `FramesWritten` (t), `FramesRepeated` (t).
+or `""`), `OutputFile` (s), `FramesWritten` (t), `FramesRepeated` (t),
+`WaitingForContent` (b).
 Changes are published right after each method and once a second otherwise,
 so the frame counters update at most once a second.
 
