@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Plugs the virtual monitor in, captures one frame and saves it as a PPM
 //! image, using the device directly (no daemon).
 //!

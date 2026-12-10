@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! In-process recording: a thread that reads frames from the device and
 //! feeds the encoder, keeping the output's timing real-time when frames are
 //! missed. This is what `vcrrr-daemon` runs; use it directly to record

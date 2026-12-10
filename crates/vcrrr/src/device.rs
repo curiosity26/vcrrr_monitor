@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Safe access to `/dev/vcrrr_monitor`.
 
 use std::ffi::c_void;

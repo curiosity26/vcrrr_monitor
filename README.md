@@ -196,7 +196,12 @@ Not yet tried on x86 or on bare metal with a real GPU.
 
 ## License
 
-GPL-2.0-only (see [LICENSE](LICENSE)), except the UAPI header
-`driver/vcrrr_ioctl.h`, which is MIT ([LICENSES/MIT.txt](LICENSES/MIT.txt))
-so programs under any license can include it. Each source file states its
-license in an SPDX line.
+- The kernel module, the recorder (`vcrrr-daemon`) and the tests:
+  GPL-2.0-only ([LICENSE](LICENSE)).
+- The `vcrrr` Rust library: MIT OR Apache-2.0, at your option
+  ([LICENSES/MIT.txt](LICENSES/MIT.txt),
+  [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)).
+- The UAPI header `driver/vcrrr_ioctl.h`: MIT.
+
+The library and the header are permissive so programs under any license can
+use them. Source files state their license in an SPDX line.

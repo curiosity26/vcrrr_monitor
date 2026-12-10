@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Client of the `vcrrr-daemon` D-Bus service (`org.vcrrr.Monitor1` on the
 //! session bus). The service is started on demand by D-Bus activation;
 //! nothing needs to be running beforehand. Interface reference:

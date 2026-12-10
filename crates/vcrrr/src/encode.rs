@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Live encoding: raw XRGB8888 frames piped into an `ffmpeg` child process.
 //!
 //! Needs `ffmpeg` with libx264 on `PATH`.

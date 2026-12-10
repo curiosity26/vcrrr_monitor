@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! The org.vcrrr.Monitor1 D-Bus service.
 //!
 //! Clients Open() to keep the virtual monitor plugged in and Close() when

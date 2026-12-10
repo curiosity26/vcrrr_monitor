@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 //! vcrrr-daemon: records the vcrrr_monitor virtual display.
 //!
 //! `vcrrr-daemon serve` is the D-Bus service (started on demand by D-Bus

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! `vcrrr-daemon mirror`: show the main display on the virtual monitor too,
 //! at the main display's own resolution, through GNOME's (Mutter's)
 //! org.gnome.Mutter.DisplayConfig. GNOME-specific; the recorder itself is

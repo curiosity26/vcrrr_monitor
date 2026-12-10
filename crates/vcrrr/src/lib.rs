@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Rust library for `vcrrr_monitor`, a virtual monitor for Linux that can
 //! be recorded.
 //!

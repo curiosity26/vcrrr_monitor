@@ -4,7 +4,9 @@ description = "Library for the vcrrr_monitor virtual monitor: plug it in, read i
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# Permissive, unlike the daemon and the kernel module (GPL-2.0-only), so
+# programs under any license can use it.
+license = "MIT OR Apache-2.0"
 repository.workspace = true
 keywords = ["drm", "screen-capture", "virtual-display", "linux", "recording"]
 categories = ["multimedia::video", "os::linux-apis"]

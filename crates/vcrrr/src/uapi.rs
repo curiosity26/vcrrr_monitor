@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! The kernel ABI: a mirror of `driver/vcrrr_ioctl.h` (structs, constants,
 //! raw ioctls). Keep in step with the kernel header: the size assertions
 //! below catch layout drift at compile time. Most programs want

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Records the virtual monitor for a few seconds through the vcrrr-daemon
 //! D-Bus service (started on demand), printing status changes.
 //!
