@@ -1,0 +1,5 @@
+# /dev/vcrrr_monitor: let the user at the active local seat (and so the
+# per-user capture daemon) open it, the way /dev/dri/card* is granted.
+# "uaccess" makes logind add an ACL for that user; it must run before
+# 73-seat-late.rules, hence the 70- prefix.
+SUBSYSTEM=="misc", KERNEL=="vcrrr_monitor", TAG+="uaccess", MODE="0660"

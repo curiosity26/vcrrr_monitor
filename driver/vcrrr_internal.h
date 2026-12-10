@@ -15,6 +15,9 @@
 #include <linux/poll.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
+#include <linux/rwsem.h>
+#include <linux/workqueue.h>
+#include <drm/drm_rect.h>
 
 #include "vcrrr_ioctl.h"
 
@@ -25,27 +28,51 @@
 /* Ring buffer slot count */
 #define VCMIRROR_RING_SLOTS  VCMIRROR_RING_SLOTS_DEFAULT
 
+/* Largest pixel payload of a frame: the largest advertised mode. */
+#define VCMIRROR_MAX_FRAME_BYTES \
+	((size_t)VCMIRROR_DEFAULT_WIDTH * VCMIRROR_DEFAULT_HEIGHT * 4)
+
 /**
- * struct vcrrr_ring_slot — one slot in the capture ring buffer.
+ * struct vcrrr_ring_slot — one captured frame.
+ *
+ * sem: the producer holds it for writing while filling the slot; readers
+ * hold it for reading while copying out, then check seq still matches the
+ * frame they wanted (the slot may have been reused before they got it).
  */
 struct vcrrr_ring_slot {
-	struct drm_gem_shmem_object *gem;  /* GEM object holding pixel data */
-	void *kmap;                         /* kernel virtual address */
-	bool occupied;                      /* true if slot has a frame */
-	u64 seq;                            /* sequence number of this frame */
+	struct rw_semaphore sem;
+	void *data;                      /* VCMIRROR_MAX_FRAME_BYTES, vmalloc */
+	struct vcrrr_frame_header hdr;   /* valid when seq != 0 */
+	u64 seq;                         /* frame in this slot, 0 = none */
 };
 
 /**
- * struct vcrrr_ring — single-producer, multi-consumer ring buffer.
+ * struct vcrrr_ring — single producer (capture work), many readers.
+ *
+ * Frame seq numbers start at 1 and never repeat; frame n lives in
+ * slots[n % VCMIRROR_RING_SLOTS]. Readable frames are
+ * [max(first_seq, seq - SLOTS + 1), seq].
  */
 struct vcrrr_ring {
 	struct vcrrr_ring_slot slots[VCMIRROR_RING_SLOTS];
+	bool allocated;              /* slot data exists (dev->lock) */
+	spinlock_t lock;             /* protects the fields below */
+	u64 seq;                     /* newest frame produced, 0 = none */
+	u64 first_seq;               /* oldest frame of this recording */
+	bool active;                 /* START..STOP: readers wait, not EOF */
+	u64 frames_captured;         /* since START */
+	u32 dropped_frames;          /* skipped by slow readers, since START */
+	wait_queue_head_t wq;        /* new frame, or capture stopped */
+};
+
+/**
+ * struct vcrrr_scanout — what the primary plane currently shows.
+ * Set by the plane's atomic_update; holds a reference on fb.
+ */
+struct vcrrr_scanout {
 	spinlock_t lock;
-	wait_queue_head_t wq;        /* woken when a frame is available */
-	atomic_t write_idx;          /* producer writes here (mod VCMIRROR_RING_SLOTS) */
-	atomic_t read_idx[VCMIRROR_RING_SLOTS_MAX]; /* per-fd consumer read positions */
-	u64 total_frames;            /* total frames ever produced */
-	u32 dropped_frames;          /* frames overwritten before being read */
+	struct drm_framebuffer *fb;  /* NULL when the plane is not visible */
+	u32 x, y, width, height;     /* visible source rectangle, pixels */
 };
 
 /**
@@ -66,30 +93,29 @@ struct vcrrr_device {
 	struct file *conn_owner;
 	bool connected;
 
-	/* Capture state */
-	bool capturing;              /* true when timer is running */
-	bool paused;                /* true when paused (timer stopped, buffer retained) */
+	/* Capture state (lock) */
+	bool capturing;              /* START..STOP */
+	bool paused;                 /* timer stopped, frames retained */
 
-	/* Ring buffer for captured frames */
+	struct vcrrr_scanout scanout;
 	struct vcrrr_ring ring;
 
 	/* Char device: /dev/vcrrr_monitor */
 	struct miscdevice misc;
 	bool misc_registered;
 
-	/* Capture timer */
+	/*
+	 * Capture: the hrtimer ticks at VCMIRROR_FPS and queues capture_work,
+	 * which copies the scanout into the ring (vmap may sleep, so it cannot
+	 * run in the timer). Ordered queue: one frame at a time; a tick that
+	 * finds the previous copy still running is skipped.
+	 */
 	struct hrtimer capture_timer;
-	ktime_t capture_period;     /* 1/30th of a second */
+	ktime_t capture_period;
+	struct workqueue_struct *capture_wq;
+	struct work_struct capture_work;
 
-	/* Current display mode */
-	u32 current_width;
-	u32 current_height;
-
-	/* Frame format */
-	u32 pixel_format;           /* DRM_FORMAT_XRGB8888 */
-
-	/* Statistics */
-	u64 frames_captured;
+	u32 pixel_format;            /* DRM_FORMAT_XRGB8888 */
 };
 
 /**
@@ -116,6 +142,8 @@ struct vcrrr_plane {
 
 /* Display side (vcrrr_monitor_drv.c) */
 void vcrrr_connector_hotplug(struct vcrrr_device *dev);
+void vcrrr_scanout_set(struct vcrrr_device *dev, struct drm_framebuffer *fb,
+		       const struct drm_rect *src);
 
 /* Capture subsystem + char device (vcrrr_capture.c) */
 int vcrrr_capture_init(struct vcrrr_device *dev);

@@ -12,8 +12,10 @@
 | `O_RDWR`   | Read frames + issue control ioctls |
 
 Control ioctls (everything but `GET_INFO`) fail with `-EBADF` on a read-only
-open. The node is a misc device, mode 0600 root:root until a udev rule grants
-access to the daemon's user.
+open. The node is a misc device; `udev/70-vcrrr-monitor.rules` (install with
+`make -C driver install-udev`) makes it 0660 and tags it `uaccess`, so logind
+gives the user at the active local seat read/write access (an ACL), the same
+way `/dev/dri/card*` is granted. Without the rule it is 0600 root.
 
 Multiple readers are supported (each gets an independent read index into the ring).
 
@@ -25,22 +27,24 @@ Multiple readers are supported (each gets an independent read index into the rin
 
 ```c
 struct vcrrr_info {
-    __u32 width;            // current framebuffer width
-    __u32 height;           // current framebuffer height
+    __u32 width;            // visible scanout width, 0 if nothing shown
+    __u32 height;           // visible scanout height, 0 if nothing shown
     __u32 fps;              // capture rate (always 30)
     __u32 pixel_format;     // DRM fourcc (e.g. DRM_FORMAT_XRGB8888)
     __u32 ring_slots;       // number of ring buffer slots
-    __u32 frame_size;       // bytes per frame (width * height * 4)
+    __u32 frame_size;       // pixel bytes per frame now (width * height * 4)
     __u32 capturing;        // 1 if currently capturing, 0 otherwise
     __u32 connected;        // 1 if the virtual monitor is plugged in
     __u64 frames_captured;  // total frames captured since START
-    __u32 dropped_frames;   // frames lost due to slow reader
-    __u32 reserved;         // 0
+    __u32 dropped_frames;   // frames skipped by slow readers, since START
+    __u32 max_frame_size;   // largest pixel payload (3840x2160x4)
 };
 ```
 
 No implicit padding: the layout (48 bytes) is the same for 32- and 64-bit
-userspace.
+userspace. width/height stay 0 after CONNECT until the compositor puts
+something on the monitor (GNOME: ~200 ms); wait for that before START, or
+the first frames are simply not produced.
 
 ##### `VCMIRROR_IOC_CONNECT` — Plug the virtual monitor in
 
@@ -99,14 +103,27 @@ Switches the active mode. Requires a compositor re-commit.
 
 #### Read Interface
 
-`read()` returns one frame per call:
+`read()` returns one whole frame per call:
 
 ```
-[ vcrrr_frame_header (32 bytes) ][ pixel data (width * height * 4 bytes) ]
+[ vcrrr_frame_header (40 bytes) ][ pixel data (stride * height bytes) ]
 ```
 
-Blocks if no frame is available. Returns `-EAGAIN` in non-blocking mode.
-Returns `0` (EOF) when the device is stopped and ring is drained.
+- A buffer of `VCMIRROR_FRAME_HEADER_SIZE + max_frame_size` bytes always
+  fits. A smaller buffer than the frame gets `-EINVAL` and the frame is not
+  consumed.
+- Blocks while capturing (or paused) and no new frame is ready; `-EAGAIN`
+  with `O_NONBLOCK`.
+- Returns `0` (EOF) when not capturing and this reader has read every frame
+  left in the ring: before the first START, after STOP once drained, and
+  after DISCONNECT (which frees the ring).
+- Each open file reads independently, starting from the oldest frame in the
+  ring. A reader that falls more than `ring_slots` frames behind skips to the
+  oldest frame still there; the skipped frames count in `dropped_frames`.
+- START discards frames from an earlier recording.
+- Frames are captured every 1/30 s from whatever the compositor last put on
+  the monitor, so an unchanged screen still yields 30 identical frames per
+  second.
 
 ##### Frame Header
 
@@ -115,7 +132,7 @@ struct vcrrr_frame_header {
     __u32 magic;          // 0x56434D52 ("VCMM")
     __u32 width;          // frame width in pixels
     __u32 height;         // frame height in pixels
-    __u32 stride;         // bytes per row (may include padding)
+    __u32 stride;         // bytes per row (currently always width * 4)
     __u64 seq;            // monotonically increasing sequence number
     __u64 timestamp_ns;   // kernel timestamp (ktime_get_ns)
     __u32 pixel_format;   // DRM fourcc code
@@ -127,10 +144,9 @@ struct vcrrr_frame_header {
 
 | Event | Meaning |
 |-------|---------|
-| `POLLIN`  | Frame data available to read |
-| `POLLPRI` | New frame arrived (edge-triggered, for level-triggered epoll) |
-| `POLLERR` | Device error (shouldn't happen in normal operation) |
-| `POLLHUP` | Device closed / removed |
+| `POLLIN`  | A frame is ready, or read() would return EOF |
+
+No other events are reported.
 
 ---
 

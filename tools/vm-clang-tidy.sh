@@ -13,7 +13,7 @@ set -euo pipefail
 vm=${VCRRR_VM:-"Ubuntu 24.04.3 ARM64"}
 dir=${VCRRR_VM_DIR:-/tmp/vcrrr_guardrails}
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
-host_src=$root/driver/
+host_src=$root/
 
 sq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 

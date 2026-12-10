@@ -152,3 +152,32 @@ Also: `prlctl exec` round-trips are expensive. Batch queries into single shell i
 | Daemon lifetime | On demand (D-Bus/socket activation) | Available to apps without running, or showing a monitor, when idle. |
 | Char device | misc device, `/dev/vcrrr_monitor` | No major/class bookkeeping; `.owner` pins the module while open; sysfs unbind disabled. |
 
+
+---
+
+## 2026-12-10 — Frame capture working
+
+### What Happened
+
+- Capture implemented: the plane's atomic_update hands the visible fb to the
+  capture path; a 30 Hz hrtimer queues a work item that vmaps it and copies
+  the visible rectangle into a 3-slot ring; read() returns header + pixels,
+  poll() reports readiness, per-reader positions with drop counting.
+- udev rule (`uaccess`) gives the desktop user access to the node.
+- Verified in a logged-in GNOME session as that user: Virtual-17 extends the
+  desktop, 90 consecutive 3840x2160 frames at 29.97 fps, slow reader skips
+  and counts drops, pause/resume, STOP drains to EOF, DISCONNECT frees the
+  ring. A captured frame shows the desktop wallpaper.
+- Fixed in the UAPI: the frame header is 40 bytes, not 32
+  (VCMIRROR_FRAME_HEADER_SIZE was wrong; now static_assert'ed).
+- The guardrails build now also builds and lints tests/*.c on the VM.
+
+### Decisions Log Addendum
+
+| Decision | Choice | Rationale |
+|----------|--------|-----------|
+| Where capture copies | Work item, not the hrtimer callback | vmap/dma-buf CPU access can sleep. Ordered queue: a tick that finds the last copy still running is skipped rather than piling up. |
+| Which fb is captured | Reference taken in plane atomic_update | No reaching into plane->state without modeset locks; the ref keeps the fb alive while copying. |
+| Ring memory | 3 × 33 MB vmalloc, allocated on START, freed on DISCONNECT | Sized for the largest mode so mode changes need no realloc; nothing held while unplugged. |
+| Reader/producer exclusion | Per-slot rw_semaphore + seq re-check | Readers can copy different slots concurrently; a reader never sees a half-written frame. |
+| Node access | udev `uaccess` tag | Same model as /dev/dri/card*: the active seat user, which is who runs the on-demand daemon. |

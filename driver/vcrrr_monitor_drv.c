@@ -108,13 +108,54 @@ static int vcrrr_plane_atomic_check(struct drm_plane *plane,
 }
 
 /*
- * drm_atomic_helper_commit_planes() calls atomic_update without a NULL
- * check, so it is mandatory. There is no scanout hardware: the capture
- * path will read plane->state->fb when it runs, so nothing to program here.
+ * Make fb (NULL: nothing visible) what the capture path reads, with src its
+ * visible source rectangle in 16.16 fixed point. Takes a reference on the
+ * new fb and drops the one on the old. Process context.
+ */
+void vcrrr_scanout_set(struct vcrrr_device *vcrrr, struct drm_framebuffer *fb,
+		       const struct drm_rect *src)
+{
+	struct drm_framebuffer *old;
+
+	if (fb)
+		drm_framebuffer_get(fb);
+
+	spin_lock(&vcrrr->scanout.lock);
+	old = vcrrr->scanout.fb;
+	vcrrr->scanout.fb = fb;
+	if (fb) {
+		/* drm_atomic_helper_check_plane_state() clipped src to fb. */
+		vcrrr->scanout.x = (u32)(src->x1 >> 16);
+		vcrrr->scanout.y = (u32)(src->y1 >> 16);
+		vcrrr->scanout.width = (u32)(drm_rect_width(src) >> 16);
+		vcrrr->scanout.height = (u32)(drm_rect_height(src) >> 16);
+	} else {
+		vcrrr->scanout.x = 0;
+		vcrrr->scanout.y = 0;
+		vcrrr->scanout.width = 0;
+		vcrrr->scanout.height = 0;
+	}
+	spin_unlock(&vcrrr->scanout.lock);
+
+	if (old)
+		drm_framebuffer_put(old);
+}
+
+/*
+ * There is no scanout hardware: "showing" a framebuffer means handing it to
+ * the capture path. Mandatory: drm_atomic_helper_commit_planes() calls
+ * atomic_update without a NULL check, and (with no atomic_disable) also to
+ * disable the plane, when the new state has no visible fb.
  */
 static void vcrrr_plane_atomic_update(struct drm_plane *plane,
 				      struct drm_atomic_state *state)
 {
+	struct drm_plane_state *new_state =
+		drm_atomic_get_new_plane_state(state, plane);
+	struct vcrrr_device *vcrrr = plane->dev->dev_private;
+
+	vcrrr_scanout_set(vcrrr, new_state->visible ? new_state->fb : NULL,
+			  &new_state->src);
 }
 
 static const struct drm_plane_helper_funcs vcrrr_plane_helper_funcs = {
@@ -372,11 +413,11 @@ static int vcrrr_probe(struct platform_device *pdev)
 	if (!vcrrr)
 		return -ENOMEM;
 
-	vcrrr->current_width = VCMIRROR_DEFAULT_WIDTH;
-	vcrrr->current_height = VCMIRROR_DEFAULT_HEIGHT;
 	vcrrr->pixel_format = DRM_FORMAT_XRGB8888;
 	vcrrr->capture_period = ns_to_ktime(NSEC_PER_SEC / VCMIRROR_FPS);
 	mutex_init(&vcrrr->lock);
+	/* Before any DRM client can commit (atomic_update uses it). */
+	spin_lock_init(&vcrrr->scanout.lock);
 
 	/* Allocate DRM device — returns a pointer to the drm_device */
 	drm = drm_dev_alloc(&vcrrr_drm_driver, &pdev->dev);
@@ -504,8 +545,10 @@ static void vcrrr_remove(struct platform_device *pdev)
 		 * device it reports on. */
 		vcrrr_capture_cleanup(vcrrr);
 		drm_dev_unregister(vcrrr->drm_ptr);
-		/* Disable any output a client enabled before tearing down. */
+		/* Disable any output a client enabled before tearing down;
+		 * this also drops the scanout fb reference. */
 		drm_atomic_helper_shutdown(vcrrr->drm_ptr);
+		vcrrr_scanout_set(vcrrr, NULL, NULL);
 		drm_dev_put(vcrrr->drm_ptr);
 	}
 

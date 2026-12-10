@@ -25,14 +25,14 @@
 /* Capture rate */
 #define VCMIRROR_FPS  30
 
-/* Frame header size in bytes */
-#define VCMIRROR_FRAME_HEADER_SIZE  32
+/* Frame header size in bytes: sizeof(struct vcrrr_frame_header) */
+#define VCMIRROR_FRAME_HEADER_SIZE  40
 
 /**
  * struct vcrrr_frame_header — prepended to each frame read from the device.
  *
- * Followed immediately by `width * height * 4` bytes of pixel data
- * in the format indicated by `pixel_format`.
+ * Followed immediately by `stride * height` bytes of pixel data in the
+ * format indicated by `pixel_format` (stride == width * 4: rows are packed).
  */
 struct vcrrr_frame_header {
 	__u32 magic;          /* VCMIRROR_FRAME_MAGIC */
@@ -52,17 +52,19 @@ struct vcrrr_frame_header {
  * userspace and no uninitialized kernel bytes can reach userspace.
  */
 struct vcrrr_info {
-	__u32 width;            /* current framebuffer width */
-	__u32 height;           /* current framebuffer height */
+	__u32 width;            /* visible scanout width, 0 if nothing shown */
+	__u32 height;           /* visible scanout height, 0 if nothing shown */
 	__u32 fps;              /* capture rate (always 30) */
 	__u32 pixel_format;     /* DRM fourcc code */
 	__u32 ring_slots;       /* number of ring buffer slots */
-	__u32 frame_size;       /* bytes per frame (width * height * 4) */
+	__u32 frame_size;       /* pixel bytes per frame now (width * height * 4) */
 	__u32 capturing;        /* 1 if currently capturing, 0 otherwise */
 	__u32 connected;        /* 1 if the virtual monitor is plugged in */
 	__u64 frames_captured;  /* total frames captured since START */
 	__u32 dropped_frames;   /* frames lost due to slow reader */
-	__u32 reserved;         /* 0 */
+	__u32 max_frame_size;   /* largest pixel payload a frame can have; a
+				 * read() buffer of VCMIRROR_FRAME_HEADER_SIZE +
+				 * max_frame_size always fits one frame */
 };
 
 /*
@@ -79,7 +81,16 @@ struct vcrrr_info {
  * Compositors may ignore a disconnect that is undone quickly (Mutter
  * debounces for 3 s), so do not cycle CONNECT/DISCONNECT per recording.
  *
- * START/PAUSE/RESUME need the monitor connected (-ENOTCONN).
+ * START/PAUSE/RESUME need the monitor connected (-ENOTCONN). START discards
+ * frames left from an earlier recording. Frames from STOP remain readable
+ * until DISCONNECT, which frees the ring.
+ *
+ * read() returns one whole frame: header + pixels. -EINVAL if the buffer is
+ * smaller than the frame (nothing consumed), -EAGAIN with O_NONBLOCK when
+ * no frame is ready, 0 (EOF) once capture is stopped and this reader has
+ * read every remaining frame. Each open file reads independently, from the
+ * oldest frame still in the ring; frames it fell too far behind on are
+ * skipped and counted in dropped_frames.
  */
 #define VCMIRROR_IOC_GET_INFO    _IOR(VCMIRROR_IOC_MAGIC, 1, struct vcrrr_info)
 #define VCMIRROR_IOC_START       _IO(VCMIRROR_IOC_MAGIC, 2)

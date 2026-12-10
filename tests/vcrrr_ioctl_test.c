@@ -26,6 +26,8 @@
 #include "../driver/vcrrr_ioctl.h"
 
 #define DEV_PATH "/dev/vcrrr_monitor"
+/* 3840x2160 XRGB8888: the largest advertised mode. */
+#define VCMIRROR_DEFAULT_MAX_FRAME (3840u * 2160u * 4u)
 
 static int failures;
 static const char *status_file;
@@ -37,9 +39,9 @@ static void check_rc(const char *what, int rc, int want_errno)
 	if (got == want_errno) {
 		printf("ok   %-34s -> %s\n", what, want_errno ? strerror(got) : "0");
 	} else {
-		printf("FAIL %-34s -> %s, want %s\n", what,
-		       got ? strerror(got) : "0",
-		       want_errno ? strerror(want_errno) : "0");
+		/* strerror() reuses one buffer: one call per printf. */
+		printf("FAIL %-34s -> %s", what, got ? strerror(got) : "0");
+		printf(", want %s\n", want_errno ? strerror(want_errno) : "0");
 		failures++;
 	}
 }
@@ -57,9 +59,11 @@ static void check_connected(int fd, unsigned int want)
 		failures++;
 		return;
 	}
-	if (info.connected != want || info.reserved != 0) {
-		printf("FAIL GET_INFO connected=%u reserved=%u, want %u/0\n",
-		       info.connected, info.reserved, want);
+	if (info.connected != want ||
+	    info.max_frame_size != VCMIRROR_DEFAULT_MAX_FRAME) {
+		printf("FAIL GET_INFO connected=%u max_frame_size=%u, want %u/%u\n",
+		       info.connected, info.max_frame_size, want,
+		       VCMIRROR_DEFAULT_MAX_FRAME);
 		failures++;
 	} else {
 		printf("ok   GET_INFO connected=%u (%ux%u@%u, capturing=%u)\n",
@@ -72,6 +76,7 @@ static void check_connected(int fd, unsigned int want)
 static void check_status(const char *want)
 {
 	char buf[32] = "";
+	char *nl;
 	FILE *f;
 
 	if (!status_file)
@@ -85,7 +90,9 @@ static void check_status(const char *want)
 		return;
 	}
 	fclose(f);
-	buf[strcspn(buf, "\n")] = '\0';
+	nl = strchr(buf, '\n');
+	if (nl)
+		*nl = '\0';
 	if (strcmp(buf, want) != 0) {
 		printf("FAIL connector status \"%s\", want \"%s\"\n", buf, want);
 		failures++;

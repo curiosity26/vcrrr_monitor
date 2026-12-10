@@ -20,10 +20,12 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
 - Kernel headers at `/usr/src/linux-headers-$(uname -r)/` (7.0.0-44-generic since 2026-12-08)
 - Module source synced to VM at `/tmp/vcrrr_src/`
 - **Guardrails check:** `~/.claude/skills/c-cpp-guardrails/scripts/check.sh` runs
-  `tools/vm-build.sh`, which copies `driver/` into a fresh `/tmp/vcrrr_guardrails/`
-  on the VM and builds with `KCFLAGS=-Werror`, then generates a clang-friendly
+  `tools/vm-build.sh`, which copies `driver/` and `tests/` into a fresh
+  `/tmp/vcrrr_guardrails/` on the VM (same layout), builds the module with
+  `KCFLAGS=-Werror` (-> `driver/vcrrr_monitor.ko`) and each `tests/*.c` with
+  gcc `-Werror` (-> `tests/<name>`), then generates a clang-friendly
   `compile_commands.json` there. `tools/vm-clang-tidy.sh` runs clang-tidy 21
-  (apt, on the VM) against it and maps paths back to `driver/`. Checks are in
+  (apt, on the VM) against it and maps paths back to the repo. Checks are in
   `.clang-tidy` (C/kernel-specific; analyzer core findings fail the check). The test step
   SKIPs (no automated insmod test yet).
 
@@ -72,10 +74,13 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
   `journalctl _PID=<gnome-shell>`; `unset-environment` afterwards
   (/etc/environment.d and unit drop-ins are not picked up)
 - Never rmmod a build known to be broken: reboot instead
-- ioctl test: copy `tests/vcrrr_ioctl_test.c` and `driver/vcrrr_ioctl.h`
-  to the VM keeping the `tests/` + `driver/` layout, `gcc -Wall -Wextra
-  -Werror -o t tests/vcrrr_ioctl_test.c`, run as root:
-  `./t /sys/class/drm/card0-Virtual-17/status [hold_seconds]`
+- Tests (built by vm-build.sh; the build dir is root-only, so copy them to
+  a 0755 dir to run as the desktop user):
+  `vcrrr_ioctl_test /sys/class/drm/card0-Virtual-17/status [hold_seconds]`
+  (state machine; leaves nothing connected) and
+  `vcrrr_capture_test [frame.bmp]` (needs a compositor that lights the
+  monitor: records 90 frames, checks rate/drops/pause/EOF; the BMP is a 4x
+  downscaled frame, `sips -s format png` on the host to view it)
 - `dmesg -C` clears the buffer — useful for isolating new module output
 - insmod may hang if DRM objects are incomplete — add debug prints between steps
 - `drm_mode_config_init` must be called before setting `.funcs` (use `drmm_mode_config_init`)
@@ -91,7 +96,8 @@ driver/              Kernel module (C)
   vcrrr_internal.h   Internal structs and function declarations
   vcrrr_monitor_drv.c  Main DRM driver + probe/init logic
   vcrrr_capture.c    Char device + ioctls (capture timer/ring still stubs)
-tests/               Userspace tests run on the VM (vcrrr_ioctl_test.c)
+tests/               Userspace tests run on the VM (ioctl + capture)
+udev/                70-vcrrr-monitor.rules (uaccess for /dev/vcrrr_monitor)
 .agents/             c-cpp-guardrails settings
 daemon/              Userspace daemon (Rust) — not yet created
 plans/               Architecture, API reference, progress log
@@ -118,14 +124,15 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
   monitor in and out; the connector starts disconnected, `.detect` reports
   the flag, `drm_connector_helper_hpd_irq_event` sends the uevent. The open
   file that connected owns it; its last close unplugs ✅
-- Capture ioctls (START/STOP/PAUSE/RESUME) are a state machine only; no
-  timer or ring buffer yet. read() returns 0, poll() never readable
-- `tests/vcrrr_ioctl_test.c` passes on the VM, and Mutter (greeter) adds
-  Virtual-17 at 3840x2160@29.99 on CONNECT, removes it on DISCONNECT ✅
+- Capture ✅: plane atomic_update keeps a ref on the visible fb; a 30 Hz
+  hrtimer queues work on an ordered WQ_HIGHPRI workqueue that vmaps the fb
+  and copies the visible rect into a 3-slot ring (vmalloc, 33 MB/slot,
+  allocated on START, freed on DISCONNECT); per-slot rwsems vs readers.
+  read()/poll() per API.md
+- Verified in the logged-in GNOME session, as the desktop user via the
+  uaccess udev rule: both tests pass; Virtual-17 extends the desktop at
+  (1504,0); capture 29.97 fps at 3840x2160, the frame shows the wallpaper ✅
 
 ## Next Steps
-1. Implement capture timer + ring buffer (read plane->state->fb), read()
-   and poll()
-2. udev rule for /dev/vcrrr_monitor permissions (daemon user)
-3. Daemon (on demand, D-Bus/socket activated): OpenMonitor -> CONNECT,
+1. Daemon (on demand, D-Bus/socket activated): OpenMonitor -> CONNECT,
    Start/StopRecording -> START/STOP; exits (and unplugs) when idle

@@ -17,6 +17,12 @@ install:
 	make -C $(KDIR) M=$(PWD) modules_install
 	depmod -a
 
+# Desktop user access to /dev/vcrrr_monitor (see udev/70-vcrrr-monitor.rules)
+install-udev:
+	install -m 644 ../udev/70-vcrrr-monitor.rules /etc/udev/rules.d/
+	udevadm control --reload
+	udevadm trigger --subsystem-match=misc --sysname-match=vcrrr_monitor
+
 # Convenience: build and load
 load: all
 	sudo insmod vcrrr_monitor.ko
@@ -25,3 +31,5 @@ unload:
 	sudo rmmod vcrrr_monitor 2>/dev/null || true
 
 reload: unload load
+
+.PHONY: all clean install install-udev load unload reload
