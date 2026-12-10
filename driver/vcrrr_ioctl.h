@@ -1,8 +1,12 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: MIT */
 /*
  * vcrrr_monitor — UAPI header for the virtual monitor character device.
  *
- * Shared between the kernel module and userspace consumers.
+ * Shared between the kernel module and userspace consumers. MIT licensed
+ * (see LICENSES/MIT.txt), unlike the rest of the module, so that programs
+ * under any license can include it.
+ *
+ * Copyright (c) 2026 Alex Boyce
  */
 
 #ifndef _VCMIRROR_IOCTL_H_

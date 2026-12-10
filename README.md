@@ -196,4 +196,7 @@ Not yet tried on x86 or on bare metal with a real GPU.
 
 ## License
 
-GPL-2.0-only (see [LICENSE](LICENSE)).
+GPL-2.0-only (see [LICENSE](LICENSE)), except the UAPI header
+`driver/vcrrr_ioctl.h`, which is MIT ([LICENSES/MIT.txt](LICENSES/MIT.txt))
+so programs under any license can include it. Each source file states its
+license in an SPDX line.
