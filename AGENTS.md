@@ -172,7 +172,9 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
   placeholder frames and starts at the first non-black frame
   (wait_for_content, default on; WaitingForContent property)
 
+- systemd user unit ✅: D-Bus activation goes through vcrrr-daemon.service
+  (Type=dbus); `journalctl --user -u vcrrr-daemon`
+
 ## Next Steps
-1. A systemd user unit as an alternative to plain D-Bus activation
-2. Capture cost: the 4K copy runs once in the kernel and once more in
+1. Capture cost: the 4K copy runs once in the kernel and once more in
    read(); an mmap'ed ring would save one 33 MB copy per frame

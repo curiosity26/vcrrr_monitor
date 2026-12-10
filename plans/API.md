@@ -214,7 +214,11 @@ MKV in clusters. A resolution change mid-recording starts a new file:
 ### D-Bus interface `org.vcrrr.Monitor1`
 
 Bus name `org.vcrrr.Monitor1`, object `/org/vcrrr/Monitor1`. Activation
-file: `daemon/data/org.vcrrr.Monitor1.service.in`.
+file: `daemon/data/org.vcrrr.Monitor1.service.in`, which hands activation to
+the systemd user unit `vcrrr-daemon.service`
+(`daemon/data/vcrrr-daemon.service.in`, `Type=dbus`): logs in
+`journalctl --user -u vcrrr-daemon`, status in `systemctl --user status
+vcrrr-daemon`. Without systemd activation the bus runs `Exec=` directly.
 
 | Method | Signature | Meaning |
 |--------|-----------|---------|
@@ -271,8 +275,10 @@ running in another terminal.
 
 On the VM, as the desktop user: `tools/vm-cargo.sh install` (from the host)
 runs clippy (`-D warnings`), the unit tests and a release build, installs
-`~/.local/bin/vcrrr-daemon` and
-`~/.local/share/dbus-1/services/org.vcrrr.Monitor1.service`. Needs `ffmpeg`
+`~/.local/bin/vcrrr-daemon`,
+`~/.local/share/dbus-1/services/org.vcrrr.Monitor1.service` and
+`~/.local/share/systemd/user/vcrrr-daemon.service`, and reloads the user
+manager. Needs `ffmpeg`
 with libx264, the kernel module, and the udev rule (node access).
 
 ---

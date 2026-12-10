@@ -53,11 +53,20 @@ SH
 		if [ "$install" = install ]; then
 			cat <<'SH'
 if [ $rc -eq 0 ]; then
-	mkdir -p "$HOME/.local/bin" "$HOME/.local/share/dbus-1/services"
+	mkdir -p "$HOME/.local/bin" "$HOME/.local/share/dbus-1/services" "$HOME/.local/share/systemd/user"
 	install -m 755 "$CARGO_TARGET_DIR/release/vcrrr-daemon" "$HOME/.local/bin/vcrrr-daemon"
 	sed "s|@BINDIR@|$HOME/.local/bin|" data/org.vcrrr.Monitor1.service.in \
 		> "$HOME/.local/share/dbus-1/services/org.vcrrr.Monitor1.service"
-	echo "vm-cargo: installed $HOME/.local/bin/vcrrr-daemon and the D-Bus service file"
+	sed "s|@BINDIR@|$HOME/.local/bin|" data/vcrrr-daemon.service.in \
+		> "$HOME/.local/share/systemd/user/vcrrr-daemon.service"
+	echo "vm-cargo: installed $HOME/.local/bin/vcrrr-daemon, the D-Bus service file and the systemd user unit"
+	# Reload the user manager if it is running (it is while logged in).
+	export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+	if [ -S "$XDG_RUNTIME_DIR/systemd/private" ]; then
+		systemctl --user daemon-reload && echo "vm-cargo: systemd --user reloaded"
+	else
+		echo "vm-cargo: no user manager running; the unit loads at next login"
+	fi
 fi
 SH
 		fi

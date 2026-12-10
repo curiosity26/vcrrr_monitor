@@ -1,0 +1,19 @@
+# systemd user unit for the vcrrr recorder. D-Bus activation starts it (the
+# D-Bus service file names it in SystemdService=); it exits on its own after
+# 10 s idle. Logs: journalctl --user -u vcrrr-daemon. Installed by
+# tools/vm-cargo.sh install with @BINDIR@ replaced.
+[Unit]
+Description=vcrrr virtual monitor recorder (org.vcrrr.Monitor1)
+# Needs the graphical session's bus and the compositor that lights the
+# monitor; it is only ever started on demand from inside the session.
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.vcrrr.Monitor1
+ExecStart=@BINDIR@/vcrrr-daemon serve
+# SIGTERM finalizes a running recording; leave ffmpeg time to finish.
+TimeoutStopSec=30
+# Idle exit is normal and activation restarts it on demand.
+Restart=no
+NoNewPrivileges=yes

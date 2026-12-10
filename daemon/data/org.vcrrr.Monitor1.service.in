@@ -1,6 +1,8 @@
 # D-Bus session activation: the bus starts the daemon on the first call to
-# org.vcrrr.Monitor1. Installed by tools/vm-cargo.sh install with @BINDIR@
-# replaced.
+# org.vcrrr.Monitor1, through the systemd user unit (SystemdService) when
+# the bus has systemd activation, else by running Exec directly. Installed
+# by tools/vm-cargo.sh install with @BINDIR@ replaced.
 [D-BUS Service]
 Name=org.vcrrr.Monitor1
 Exec=@BINDIR@/vcrrr-daemon serve
+SystemdService=vcrrr-daemon.service
