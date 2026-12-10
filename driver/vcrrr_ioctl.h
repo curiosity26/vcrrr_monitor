@@ -103,6 +103,24 @@ struct vcrrr_frame_ref {
 	__u64 offset;      /* of the pixels in the mapping: slot * slot_bytes */
 };
 
+/**
+ * struct vcrrr_mode — VCMIRROR_IOC_SET_MODE argument.
+ *
+ * Makes width x height (at VCMIRROR_FPS, CVT timings, exact width) the
+ * monitor's preferred mode, ahead of the standard 3840x2160 and 1920x1080;
+ * 0 x 0 goes back to just those. The compositor is told to re-read the
+ * modes (it picks the preferred one for a newly configured monitor; an
+ * existing layout may keep its mode). Width 320..7680, height 240..4320,
+ * width * height at most 3840 * 2160 (the frame size the ring holds),
+ * else -EINVAL. While connected only the connection's owner may set it
+ * (-EPERM); before CONNECT any writable open may, and it applies when the
+ * monitor is plugged in. Unplugging resets it to 0 x 0.
+ */
+struct vcrrr_mode {
+	__u32 width;
+	__u32 height;
+};
+
 /*
  * Zero-copy reading. After START, mmap() the ring read-only (PROT_READ,
  * MAP_SHARED, offset 0, length vcrrr_ring_info.map_size). ACQUIRE_FRAME
@@ -150,5 +168,6 @@ struct vcrrr_frame_ref {
 #define VCMIRROR_IOC_ACQUIRE_FRAME _IOR(VCMIRROR_IOC_MAGIC, 8, struct vcrrr_frame_ref)
 #define VCMIRROR_IOC_RELEASE_FRAME _IO(VCMIRROR_IOC_MAGIC, 9)
 #define VCMIRROR_IOC_RING_INFO   _IOR(VCMIRROR_IOC_MAGIC, 10, struct vcrrr_ring_info)
+#define VCMIRROR_IOC_SET_MODE    _IOW(VCMIRROR_IOC_MAGIC, 11, struct vcrrr_mode)
 
 #endif /* _VCMIRROR_IOCTL_H_ */

@@ -159,6 +159,18 @@ A consumer wanting constant frame rate places each frame at tick index
 `base + round((timestamp_ns - base_ts) / period)`, rebasing at DISCONT, and
 repeats the previous frame for missing indices (what the daemon does).
 
+#### `VCMIRROR_IOC_SET_MODE` — Choose the monitor's resolution
+
+`_IOW('V', 11, struct vcrrr_mode {u32 width; u32 height;})`. Makes
+width x height (CVT timings at 30 Hz, exact width) the connector's preferred
+mode, listed ahead of the standard 3840x2160 and 1920x1080; `0 x 0` goes back
+to just those. While connected the compositor is sent a hotplug event and
+re-reads the modes; before CONNECT the request applies at plug-in (so the
+monitor appears at that size). Width 320-7680, height 240-4320, at most
+3840x2160 pixels (what a ring slot holds), else `-EINVAL`. Needs a writable
+open; while connected only the connection's owner (`-EPERM`). Unplugging
+resets it.
+
 #### Zero-copy reading (mmap)
 
 Instead of `read()`, a reader can map the ring and take frames in place:
@@ -253,6 +265,7 @@ vcrrr-daemon`. Without systemd activation the bus runs `Exec=` directly.
 | `StartRecording` | `a{sv} -> s` | Start recording; returns the output file (created when the recording actually starts). Needs the monitor open. Waits up to 10 s for the compositor to show something on the monitor. Options: `output` (s, absolute path; default `~/Videos/vcrrr-<unix time>.mp4`/`.mkv`, extension added if missing), `lossless` (b), `crf` (u, 0-51), `wait_for_content` (b, default true, see below). |
 | `StopRecording` | `() -> (as, t, t)` | Stop and finalize. Returns the files, frames written, and how many of those are repeats of missed frames. |
 | `PauseRecording` / `ResumeRecording` | `() -> ()` | Paused time is not in the output. |
+| `SetResolution` | `(u width, u height) -> ()` | Monitor resolution (SET_MODE); `0, 0` for the standard modes. Call before `Open` to have the monitor appear at that size; while plugged in, the compositor re-reads the modes. Cleared at unplug. |
 
 One recording at a time; any client may control it. Errors are
 `org.freedesktop.DBus.Error.Failed` with a message. `StopRecording` returns
@@ -271,7 +284,7 @@ first frame with content (or at the 10 s mark if it stays black). Past
 Properties (read-only), all emitting `PropertiesChanged`: `Connected` (b),
 `Recording` (b), `Paused` (b), `Clients` (u), `Resolution` (s, `"3840x2160"`
 or `""`), `OutputFile` (s), `FramesWritten` (t), `FramesRepeated` (t),
-`WaitingForContent` (b).
+`WaitingForContent` (b), `RequestedResolution` (s, `""` for none).
 Changes are published right after each method and once a second otherwise,
 so the frame counters update at most once a second.
 
@@ -283,8 +296,11 @@ after the properties already show `Recording=false`.
 ### CLI
 
 ```
-vcrrr-daemon monitor                 # plug the monitor in until Ctrl-C
+vcrrr-daemon monitor [--size WxH]    # plug the monitor in until Ctrl-C
+vcrrr-daemon mirror                  # mirror the main display onto it at the main
+                                     # display's resolution until Ctrl-C (GNOME)
 vcrrr-daemon record [-o FILE] [--lossless] [--crf N] [--duration SECS] [--delay SECS]
+                    [--no-wait] [--size WxH]
                                      # record until Ctrl-C, `stop`, or --duration;
                                      # --delay: plug in, wait, then record
 vcrrr-daemon pause | resume | stop   # control the current recording
@@ -296,6 +312,15 @@ vcrrr-daemon serve                   # the service (D-Bus activation runs this)
 `record` holds the monitor (`Open`) for its lifetime; to arrange windows on
 the monitor first, either use `--delay` or keep `vcrrr-daemon monitor`
 running in another terminal.
+
+`mirror` reads the main display's current mode from
+`org.gnome.Mutter.DisplayConfig`, calls `SetResolution` with its size and
+`Open`, waits for the monitor to offer that mode, then applies a
+*temporary* layout putting it into the primary logical monitor (Mutter
+mirrors monitors of the same size; refresh rates may differ). The main
+display never changes mode; on Ctrl-C the monitor unplugs and GNOME drops
+the temporary layout. Record with `vcrrr-daemon record` from another
+terminal.
 
 ### Build and install
 

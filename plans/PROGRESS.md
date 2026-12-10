@@ -320,3 +320,23 @@ Also: `prlctl exec` round-trips are expensive. Batch queries into single shell i
   (1504x1046): its resolution follows the VM window, so restoring an exact
   mode can fail; it came back as 1728x972.
 
+---
+
+## 2026-12-10 — SET_MODE and `mirror`
+
+- Kernel SET_MODE ioctl: a requested size becomes the preferred mode, ahead
+  of the standard ones; settable before CONNECT (applies at plug-in), owner
+  only while connected, reset at unplug; a connector hotplug event makes
+  the compositor re-read the modes (the status-change HPD helper sends
+  nothing when only the modes change). CVT rounds widths down to a multiple
+  of 8, so the timings are made for the width rounded up and the active
+  width set back (refresh unchanged).
+- Daemon: SetResolution (before or after Open), RequestedResolution;
+  `--size` on monitor/record; `mirror` plans the layout from Mutter's
+  DisplayConfig (pure, unit-tested) and applies it as temporary.
+- Verified in the GNOME session: ioctl test (limits, EBADF/EPERM, the new
+  first mode within 100 ms, reset at unplug); `mirror` matched the main
+  display's 1728x972 and mirrored it; the main display's mode was
+  1728x972@59.960 before, during and after; the recording is 1728x972 and
+  shows the main desktop.
+

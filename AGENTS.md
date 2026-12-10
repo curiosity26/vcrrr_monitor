@@ -184,6 +184,11 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
   30 s recorded with a user clicking around: 901 frames, 0 repeated,
   matches the screen (see PROGRESS 2026-12-10)
 
+- SET_MODE ✅ + `vcrrr-daemon mirror` (GNOME DisplayConfig, temporary
+  layout): mirrors the main display at its own resolution (1728x972 in the
+  test); main mode identical before/during/after
+- Module swaps: the user manager can take > 2 min to stop after a big
+  session (browser); the swap script waits up to 300 s
+
 ## Next Steps
-1. SET_MODE: let the daemon pick the monitor's resolution (e.g. to match
-   the main display for mirroring)
+1. Ideas: audio capture; a GUI/tray client using the D-Bus API

@@ -112,6 +112,12 @@ struct vcrrr_device {
 	struct drm_connector *connector;
 	struct file *conn_owner;
 	bool connected;
+	/*
+	 * Requested mode, width << 32 | height (0 = none), set under lock;
+	 * get_modes runs under mode_config.mutex and reads it atomically,
+	 * like connected.
+	 */
+	atomic64_t requested_mode;
 
 	/* Capture state (lock) */
 	bool capturing;              /* START..STOP */
@@ -166,6 +172,7 @@ struct vcrrr_plane {
 
 /* Display side (vcrrr_monitor_drv.c) */
 void vcrrr_connector_hotplug(struct vcrrr_device *dev);
+void vcrrr_connector_modes_changed(struct vcrrr_device *dev);
 void vcrrr_scanout_set(struct vcrrr_device *dev, struct drm_framebuffer *fb,
 		       const struct drm_rect *src);
 

@@ -42,6 +42,7 @@ static_assert(VCMIRROR_MAX_FRAME_BYTES <= U32_MAX);
 
 static_assert(sizeof(struct vcrrr_frame_ref) == 56);
 static_assert(sizeof(struct vcrrr_ring_info) == 24);
+static_assert(sizeof(struct vcrrr_mode) == 8);
 
 /* Per open file. */
 struct vcrrr_file {
@@ -395,7 +396,42 @@ static bool vcrrr_disconnect_locked(struct vcrrr_device *dev)
 	vcrrr_ring_free(&dev->ring);
 	dev->conn_owner = NULL;
 	WRITE_ONCE(dev->connected, false);
+	/* The next monitor starts with the standard modes. */
+	atomic64_set(&dev->requested_mode, 0);
 	return true;
+}
+
+/* SET_MODE: see struct vcrrr_mode in vcrrr_ioctl.h. */
+static int vcrrr_set_mode(struct vcrrr_device *dev, struct file *filp,
+			  const void __user *uarg)
+{
+	struct vcrrr_mode m;
+	bool notify;
+	u64 val;
+
+	if (copy_from_user(&m, uarg, sizeof(m)))
+		return -EFAULT;
+	if (m.width || m.height) {
+		if (m.width < 320 || m.width > 7680 ||
+		    m.height < 240 || m.height > 4320 ||
+		    (u64)m.width * m.height * 4 > VCMIRROR_MAX_FRAME_BYTES)
+			return -EINVAL;
+	}
+	val = (u64)m.width << 32 | m.height;
+
+	mutex_lock(&dev->lock);
+	if (dev->conn_owner && dev->conn_owner != filp) {
+		mutex_unlock(&dev->lock);
+		return -EPERM;
+	}
+	notify = dev->connected && (u64)atomic64_read(&dev->requested_mode) != val;
+	atomic64_set(&dev->requested_mode, (s64)val);
+	mutex_unlock(&dev->lock);
+
+	/* Before CONNECT nothing is shown yet: the modes apply at plug-in. */
+	if (notify)
+		vcrrr_connector_modes_changed(dev);
+	return 0;
 }
 
 static int vcrrr_connect(struct vcrrr_device *dev, struct file *filp)
@@ -596,6 +632,7 @@ static long vcrrr_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case VCMIRROR_IOC_RESUME:
 	case VCMIRROR_IOC_CONNECT:
 	case VCMIRROR_IOC_DISCONNECT:
+	case VCMIRROR_IOC_SET_MODE:
 		if (!(filp->f_mode & FMODE_WRITE))
 			return -EBADF;
 		break;
@@ -616,6 +653,8 @@ static long vcrrr_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return vcrrr_connect(dev, filp);
 	case VCMIRROR_IOC_DISCONNECT:
 		return vcrrr_disconnect(dev, filp);
+	case VCMIRROR_IOC_SET_MODE:
+		return vcrrr_set_mode(dev, filp, (const void __user *)arg);
 	default:
 		return -ENOTTY;
 	}

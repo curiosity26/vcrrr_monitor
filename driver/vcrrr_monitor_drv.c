@@ -178,26 +178,54 @@ static const struct drm_plane_funcs vcrrr_plane_funcs = {
  * Connector helpers
  * --------------------------------------------------------------------------- */
 
+/*
+ * Adds a width x height CVT reduced-blanking mode at VCMIRROR_FPS. CVT
+ * rounds the width down to a multiple of 8; to keep the exact width (a
+ * mirrored display can be e.g. 1366 wide), the timings are made for the
+ * width rounded up and the active width set back: htotal, clock and so the
+ * refresh rate are unchanged, horizontal blanking grows by a few pixels.
+ */
+static bool vcrrr_add_mode(struct drm_connector *connector, int width,
+			   int height, bool preferred)
+{
+	struct drm_display_mode *mode;
+
+	mode = drm_cvt_mode(connector->dev, ALIGN(width, 8), height,
+			    VCMIRROR_FPS, true /* reduced blanking */,
+			    false /* interlaced */, false /* margins */);
+	if (!mode)
+		return false;
+	if (mode->hdisplay != width) {
+		mode->hdisplay = width;
+		drm_mode_set_name(mode);
+	}
+	mode->type = DRM_MODE_TYPE_DRIVER;
+	if (preferred)
+		mode->type |= DRM_MODE_TYPE_PREFERRED;
+	/* drm_mode_probed_add() takes ownership; the core frees the mode. */
+	drm_mode_probed_add(connector, mode);
+	return true;
+}
+
 static int vcrrr_connector_get_modes(struct drm_connector *connector)
 {
+	struct vcrrr_device *vcrrr = connector->dev->dev_private;
+	u64 req = (u64)atomic64_read(&vcrrr->requested_mode);
+	int req_w = (int)(req >> 32), req_h = (int)(req & 0xffffffff);
 	size_t i;
 	int count = 0;
 
-	/* drm_mode_probed_add() takes ownership; the core frees the modes. */
-	for (i = 0; i < ARRAY_SIZE(vcrrr_mode_sizes); i++) {
-		struct drm_display_mode *mode;
-
-		mode = drm_cvt_mode(connector->dev, vcrrr_mode_sizes[i].width,
-				    vcrrr_mode_sizes[i].height, VCMIRROR_FPS,
-				    true /* reduced blanking */,
-				    false /* interlaced */, false /* margins */);
-		if (!mode)
-			break;
-		mode->type = DRM_MODE_TYPE_DRIVER;
-		if (i == 0)
-			mode->type |= DRM_MODE_TYPE_PREFERRED;
-		drm_mode_probed_add(connector, mode);
+	/* A requested mode comes first and is the preferred one. */
+	if (req_w && vcrrr_add_mode(connector, req_w, req_h, true))
 		count++;
+
+	for (i = 0; i < ARRAY_SIZE(vcrrr_mode_sizes); i++) {
+		int w = vcrrr_mode_sizes[i].width, h = vcrrr_mode_sizes[i].height;
+
+		if (w == req_w && h == req_h)
+			continue;
+		if (vcrrr_add_mode(connector, w, h, !req_w && i == 0))
+			count++;
 	}
 
 	return count;
@@ -228,6 +256,17 @@ vcrrr_connector_detect(struct drm_connector *connector, bool force)
 void vcrrr_connector_hotplug(struct vcrrr_device *vcrrr)
 {
 	drm_connector_helper_hpd_irq_event(vcrrr->connector);
+}
+
+/*
+ * The mode list changed while connected: the status did not, so
+ * drm_connector_helper_hpd_irq_event() would send nothing. Tell the
+ * compositor anyway; it re-probes (and so calls get_modes) on HOTPLUG.
+ * Process context, no modeset locks held.
+ */
+void vcrrr_connector_modes_changed(struct vcrrr_device *vcrrr)
+{
+	drm_kms_helper_connector_hotplug_event(vcrrr->connector);
 }
 
 static const struct drm_connector_funcs vcrrr_connector_funcs = {

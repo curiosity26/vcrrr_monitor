@@ -32,6 +32,58 @@
 static int failures;
 static const char *status_file;
 
+static int set_mode(int fd, unsigned int w, unsigned int h)
+{
+	struct vcrrr_mode m = { .width = w, .height = h };
+
+	return ioctl(fd, VCMIRROR_IOC_SET_MODE, &m);
+}
+
+/*
+ * Waits (up to 3 s) for the connector's first mode in sysfs to be `want`:
+ * the compositor re-probes after the hotplug event. Skipped without
+ * STATUS_FILE (its directory also holds "modes").
+ */
+static void check_first_mode(const char *want)
+{
+	char path[512], line[64] = "";
+	const char *slash;
+	int waited;
+
+	if (!status_file)
+		return;
+	slash = strrchr(status_file, '/');
+	if (!slash)
+		return;
+	snprintf(path, sizeof(path), "%.*s/modes", (int)(slash - status_file), status_file);
+	for (waited = 0; waited <= 3000; waited += 100) {
+		FILE *f = fopen(path, "r");
+		char *nl;
+
+		line[0] = '\0';
+		if (f) {
+			if (!fgets(line, sizeof(line), f))
+				line[0] = '\0';
+			fclose(f);
+		}
+		nl = strchr(line, '\n');
+		if (nl)
+			*nl = '\0';
+		if (strcmp(line, want) == 0)
+			break;
+		usleep(100 * 1000);
+	}
+	if (strcmp(line, want) == 0) {
+		printf("ok   first mode %s (after %d ms)\n", line, waited);
+	} else {
+		printf("FAIL first mode \"%s\", want \"%s\"\n", line, want);
+		failures++;
+	}
+}
+
+#define CHECK_MODE(fd, w, h, want) \
+	check_rc(#fd " SET_MODE " #w "x" #h, set_mode((fd), (w), (h)), (want))
+
 static void check_rc(const char *what, int rc, int want_errno)
 {
 	int got = rc == 0 ? 0 : errno;
@@ -135,6 +187,13 @@ int main(int argc, char **argv)
 	CHECK(a, VCMIRROR_IOC_START, ENOTCONN);
 	CHECK(a, _IO(VCMIRROR_IOC_MAGIC, 99), ENOTTY);
 
+	puts("== SET_MODE validation; a request before CONNECT applies at plug-in");
+	CHECK_MODE(ro, 1366, 768, EBADF);
+	CHECK_MODE(a, 100, 100, EINVAL);
+	CHECK_MODE(a, 3840, 2161, EINVAL);
+	CHECK_MODE(a, 8000, 1000, EINVAL);
+	CHECK_MODE(a, 1366, 768, 0);
+
 	puts("== connect: a owns it");
 	CHECK(a, VCMIRROR_IOC_CONNECT, 0);
 	CHECK(a, VCMIRROR_IOC_CONNECT, 0);
@@ -142,6 +201,13 @@ int main(int argc, char **argv)
 	CHECK(b, VCMIRROR_IOC_DISCONNECT, EPERM);
 	check_connected(ro, 1);
 	check_status("connected");
+	check_first_mode("1366x768");
+	CHECK_MODE(b, 1600, 900, EPERM);
+	CHECK_MODE(a, 1600, 900, 0);
+	check_first_mode("1600x900");
+	CHECK_MODE(a, 0, 0, 0);
+	check_first_mode("3840x2160");
+	CHECK_MODE(a, 1504, 1046, 0); /* left set: DISCONNECT must reset it */
 
 	puts("== capture state machine");
 	CHECK(a, VCMIRROR_IOC_STOP, EINVAL);
@@ -185,6 +251,7 @@ int main(int argc, char **argv)
 	check_connected(ro, 0);
 	check_status("disconnected");
 	CHECK(b, VCMIRROR_IOC_CONNECT, 0); /* the slot is free again */
+	check_first_mode("3840x2160");    /* request reset by the unplug */
 	close(b);
 	check_connected(ro, 0);
 

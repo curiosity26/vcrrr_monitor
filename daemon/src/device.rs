@@ -64,6 +64,16 @@ impl Device {
         self.simple(uapi::resume, "VCMIRROR_IOC_RESUME")
     }
 
+    /// Makes width x height the monitor's preferred mode (0 x 0: the
+    /// standard modes only). Before CONNECT it applies at plug-in.
+    pub fn set_mode(&self, width: u32, height: u32) -> Result<()> {
+        let m = uapi::Mode { width, height };
+        // SAFETY: SET_MODE reads one struct vcrrr_mode (size asserted).
+        unsafe { uapi::set_mode(self.file.as_raw_fd(), &m) }
+            .with_context(|| format!("VCMIRROR_IOC_SET_MODE {width}x{height}"))?;
+        Ok(())
+    }
+
     /// How to map the ring; None before the first START allocated it.
     pub fn ring_info(&self) -> Result<Option<RingInfo>> {
         let mut ri = RingInfo::default();

@@ -106,6 +106,16 @@ pub struct FrameRef {
 
 const _: () = assert!(size_of::<FrameRef>() == 56);
 
+/// struct vcrrr_mode, the VCMIRROR_IOC_SET_MODE argument.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Mode {
+    pub width: u32,
+    pub height: u32,
+}
+
+const _: () = assert!(size_of::<Mode>() == 8);
+
 const IOC_MAGIC: u8 = b'V';
 nix::ioctl_read!(get_info, IOC_MAGIC, 1, Info);
 nix::ioctl_none!(start, IOC_MAGIC, 2);
@@ -117,6 +127,7 @@ nix::ioctl_none!(disconnect, IOC_MAGIC, 7);
 nix::ioctl_read!(acquire_frame, IOC_MAGIC, 8, FrameRef);
 nix::ioctl_none!(release_frame, IOC_MAGIC, 9);
 nix::ioctl_read!(ring_info, IOC_MAGIC, 10, RingInfo);
+nix::ioctl_write_ptr!(set_mode, IOC_MAGIC, 11, Mode);
 
 #[cfg(test)]
 mod tests {
@@ -180,5 +191,8 @@ mod tests {
         let ior = |nr: u32, size: u32| (2u32 << 30) | (size << 16) | ((IOC_MAGIC as u32) << 8) | nr;
         assert_eq!(nix::request_code_read!(IOC_MAGIC, 8, size_of::<FrameRef>()) as u32, ior(8, 56));
         assert_eq!(nix::request_code_read!(IOC_MAGIC, 10, size_of::<RingInfo>()) as u32, ior(10, 24));
+        // SET_MODE _IOW('V', 11, 8 bytes).
+        let iow = (1u32 << 30) | (8 << 16) | ((IOC_MAGIC as u32) << 8) | 11;
+        assert_eq!(nix::request_code_write!(IOC_MAGIC, 11, size_of::<Mode>()) as u32, iow);
     }
 }

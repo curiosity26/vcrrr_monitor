@@ -5,6 +5,7 @@
 
 mod device;
 mod encoder;
+mod mirror;
 mod recorder;
 mod service;
 mod uapi;
@@ -30,7 +31,15 @@ enum Cmd {
     /// Run the D-Bus service (normally started by D-Bus activation).
     Serve,
     /// Plug the virtual monitor in and keep it until Ctrl-C.
-    Monitor,
+    Monitor {
+        /// Monitor resolution, e.g. 1366x768 (default: 3840x2160).
+        #[arg(long, value_parser = parse_size)]
+        size: Option<(u32, u32)>,
+    },
+    /// Mirror the main display onto the virtual monitor, at the main
+    /// display's own resolution, until Ctrl-C (GNOME only). Record it with
+    /// `record` from another terminal.
+    Mirror,
     /// Record the virtual monitor until Ctrl-C, `stop`, or --duration.
     Record {
         /// Output file (default ~/Videos/vcrrr-<time>.mp4, or .mkv with
@@ -54,6 +63,9 @@ enum Cmd {
         /// placeholder right after plug-in.
         #[arg(long)]
         no_wait: bool,
+        /// Monitor resolution if this plugs it in, e.g. 1366x768.
+        #[arg(long, value_parser = parse_size)]
+        size: Option<(u32, u32)>,
     },
     /// Pause the current recording.
     Pause,
@@ -79,6 +91,7 @@ trait Monitor1 {
     fn stop_recording(&self) -> zbus::Result<(Vec<String>, u64, u64)>;
     fn pause_recording(&self) -> zbus::Result<()>;
     fn resume_recording(&self) -> zbus::Result<()>;
+    fn set_resolution(&self, width: u32, height: u32) -> zbus::Result<()>;
     #[zbus(signal)]
     fn recording_stopped(&self, files: Vec<String>, frames: u64, repeated: u64, error: String) -> zbus::Result<()>;
     #[zbus(property)]
@@ -99,6 +112,8 @@ trait Monitor1 {
     fn frames_repeated(&self) -> zbus::Result<u64>;
     #[zbus(property)]
     fn waiting_for_content(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn requested_resolution(&self) -> zbus::Result<String>;
 }
 
 async fn proxy() -> Result<(zbus::Connection, Monitor1Proxy<'static>)> {
@@ -203,6 +218,37 @@ async fn info(p: &Monitor1Proxy<'_>) -> Result<()> {
     Ok(())
 }
 
+/// "WIDTHxHEIGHT" -> (width, height).
+fn parse_size(s: &str) -> Result<(u32, u32), String> {
+    let (w, h) = s.split_once(['x', 'X']).ok_or("expected WIDTHxHEIGHT, e.g. 1366x768")?;
+    let w = w.trim().parse().map_err(|_| format!("bad width in {s}"))?;
+    let h = h.trim().parse().map_err(|_| format!("bad height in {s}"))?;
+    service::validate_resolution(w, h).map_err(|e| e.to_string())?;
+    Ok((w, h))
+}
+
+async fn mirror_cmd(conn: &zbus::Connection, p: &Monitor1Proxy<'_>) -> Result<()> {
+    let ours = mirror::our_connector()?;
+    let plan = mirror::plan(conn, &ours).await?;
+    p.set_resolution(plan.width, plan.height).await?;
+    p.open().await?;
+    let applied = mirror::apply(conn, &ours, &plan).await;
+    if let Err(e) = applied {
+        let _ = p.close().await;
+        return Err(e);
+    }
+    eprintln!(
+        "mirroring {} ({}x{}) to {ours} (Ctrl-C to stop)",
+        plan.main, plan.width, plan.height
+    );
+    tokio::signal::ctrl_c().await?;
+    // Unplugging drops the temporary layout: GNOME restores the old one.
+    for f in p.close().await? {
+        println!("{f}");
+    }
+    Ok(())
+}
+
 /// Prints every PropertiesChanged and RecordingStopped from the service.
 async fn watch(conn: &zbus::Connection, p: &Monitor1Proxy<'_>) -> Result<()> {
     let props = zbus::fdo::PropertiesProxy::builder(conn)
@@ -248,7 +294,10 @@ async fn main() -> Result<()> {
     let (conn, p) = proxy().await?;
     match cli.cmd {
         Cmd::Serve => unreachable!(),
-        Cmd::Monitor => {
+        Cmd::Monitor { size } => {
+            if let Some((w, h)) = size {
+                p.set_resolution(w, h).await?;
+            }
             p.open().await?;
             eprintln!("monitor plugged in (Ctrl-C to unplug)");
             tokio::signal::ctrl_c().await?;
@@ -256,7 +305,11 @@ async fn main() -> Result<()> {
                 println!("{f}");
             }
         }
-        Cmd::Record { output, lossless, crf, duration, delay, no_wait } => {
+        Cmd::Mirror => mirror_cmd(&conn, &p).await?,
+        Cmd::Record { output, lossless, crf, duration, delay, no_wait, size } => {
+            if let Some((w, h)) = size {
+                p.set_resolution(w, h).await?;
+            }
             record(&p, output, lossless, crf, duration, delay, no_wait).await?
         }
         Cmd::Pause => p.pause_recording().await?,
@@ -272,4 +325,18 @@ async fn main() -> Result<()> {
         Cmd::Watch => watch(&conn, &p).await?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::parse_size;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("1366x768"), Ok((1366, 768)));
+        assert_eq!(parse_size("1920X1080"), Ok((1920, 1080)));
+        assert!(parse_size("1920").is_err());
+        assert!(parse_size("axb").is_err());
+        assert!(parse_size("7680x4320").is_err());
+    }
 }

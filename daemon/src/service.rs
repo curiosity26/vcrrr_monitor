@@ -58,6 +58,8 @@ struct State {
     device: Option<Device>,
     /// When the monitor was plugged in (CONNECT).
     connected_at: Option<Instant>,
+    /// SetResolution request, applied at plug-in or right away.
+    requested: Option<(u32, u32)>,
     /// Open() count per client (unique bus name).
     clients: HashMap<String, u32>,
     recording: Option<Recording>,
@@ -85,6 +87,7 @@ pub struct Snapshot {
     pub frames_written: u64,
     pub frames_repeated: u64,
     pub waiting_for_content: bool,
+    pub requested_resolution: String,
 }
 
 #[derive(Clone)]
@@ -157,6 +160,20 @@ pub fn parse_options(opts: &HashMap<String, OwnedValue>) -> Result<StartOptions>
     Ok(o)
 }
 
+/// The kernel's SET_MODE limits (it re-checks them).
+pub fn validate_resolution(width: u32, height: u32) -> Result<()> {
+    if width == 0 && height == 0 {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        (320..=7680).contains(&width)
+            && (240..=4320).contains(&height)
+            && u64::from(width) * u64::from(height) <= 3840 * 2160,
+        "unsupported resolution {width}x{height}: width 320-7680, height 240-4320, at most 3840x2160 pixels"
+    );
+    Ok(())
+}
+
 /// Until when a new recording drops leading black frames: the compositor
 /// shows black on a freshly plugged-in monitor (~1-2 s, longer right after
 /// login). Past CONTENT_WAIT after plug-in, black is real content.
@@ -200,6 +217,8 @@ impl Monitor {
             let _ = dev.disconnect();
         }
         st.connected_at = None;
+        // The kernel resets the mode at unplug; so does the request.
+        st.requested = None;
         st.last_busy = Some(Instant::now());
         stopped
     }
@@ -252,6 +271,7 @@ impl Monitor {
             frames_written: rec.map_or(0, |r| r.stats.frames_written.load(Ordering::Relaxed)),
             frames_repeated: rec.map_or(0, |r| r.stats.frames_repeated.load(Ordering::Relaxed)),
             waiting_for_content: rec.is_some_and(|r| r.stats.waiting_for_content.load(Ordering::Relaxed)),
+            requested_resolution: st.requested.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default(),
         }
     }
 
@@ -288,6 +308,9 @@ impl Monitor {
         }
         if now.waiting_for_content != last.waiting_for_content {
             self.waiting_for_content_changed(em).await?;
+        }
+        if now.requested_resolution != last.requested_resolution {
+            self.requested_resolution_changed(em).await?;
         }
         *last = now;
         for s in stopped {
@@ -345,6 +368,10 @@ impl Monitor {
         let mut st = self.state.lock().await;
         if st.device.is_none() {
             let dev = Device::open(&self.device_path, true).map_err(err_chain)?;
+            // Before CONNECT, so the monitor appears at that size.
+            if let Some((w, h)) = st.requested {
+                dev.set_mode(w, h).map_err(err_chain)?;
+            }
             dev.connect().map_err(err_chain)?;
             log::info!("monitor plugged in for {client}");
             st.device = Some(dev);
@@ -436,6 +463,22 @@ impl Monitor {
         Ok((s.files, s.frames, s.repeated))
     }
 
+    /// Asks for a width x height monitor (0, 0: the standard modes). Before
+    /// Open() it applies when the monitor is plugged in; while plugged in,
+    /// the compositor is told to re-read the modes. Cleared at unplug.
+    /// Width 320-7680, height 240-4320, at most 3840x2160 pixels.
+    async fn set_resolution(&self, width: u32, height: u32) -> fdo::Result<()> {
+        validate_resolution(width, height).map_err(err_chain)?;
+        let mut st = self.state.lock().await;
+        let req = (width != 0).then_some((width, height));
+        if let Some(dev) = &st.device {
+            dev.set_mode(width, height).map_err(err_chain)?;
+        }
+        st.requested = req;
+        self.mark_changed();
+        Ok(())
+    }
+
     async fn pause_recording(&self) -> fdo::Result<()> {
         let mut st = self.state.lock().await;
         if st.recording.is_none() || st.paused {
@@ -513,6 +556,12 @@ impl Monitor {
         self.snapshot().await.frames_repeated
     }
 
+    /// SetResolution request in effect, "WIDTHxHEIGHT", "" for none.
+    #[zbus(property)]
+    async fn requested_resolution(&self) -> String {
+        self.snapshot().await.requested_resolution
+    }
+
     /// Recording, but still dropping the compositor's black placeholder
     /// frames: nothing written yet.
     #[zbus(property)]
@@ -579,6 +628,16 @@ mod tests {
         assert_eq!(output_path("/x/clip", &lossless, t).unwrap(), PathBuf::from("/x/clip.mkv"));
         assert_eq!(output_path("/x/clip.mov", &lossless, t).unwrap(), PathBuf::from("/x/clip.mov"));
         assert!(output_path("rel.mp4", &lossless, t).is_err());
+    }
+
+    #[test]
+    fn resolution_limits() {
+        assert!(validate_resolution(0, 0).is_ok());
+        assert!(validate_resolution(1366, 768).is_ok());
+        assert!(validate_resolution(3840, 2160).is_ok());
+        assert!(validate_resolution(3840, 2161).is_err());
+        assert!(validate_resolution(100, 100).is_err());
+        assert!(validate_resolution(1920, 0).is_err());
     }
 
     #[test]
