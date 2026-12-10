@@ -159,6 +159,29 @@ A consumer wanting constant frame rate places each frame at tick index
 `base + round((timestamp_ns - base_ts) / period)`, rebasing at DISCONT, and
 repeats the previous frame for missing indices (what the daemon does).
 
+#### Zero-copy reading (mmap)
+
+Instead of `read()`, a reader can map the ring and take frames in place:
+
+1. After START, `VCMIRROR_IOC_RING_INFO` (`_IOR('V', 10, struct
+   vcrrr_ring_info {u64 map_size; u64 slot_bytes; u32 slots; u32 reserved;})`)
+   says how; `-ENODATA` before the first START allocated the ring.
+2. `mmap(NULL, map_size, PROT_READ, MAP_SHARED, fd, 0)`. Writable mappings
+   are refused (`-EPERM`), any other length or offset is `-EINVAL`.
+3. `VCMIRROR_IOC_ACQUIRE_FRAME` (`_IOR('V', 8, struct vcrrr_frame_ref
+   {struct vcrrr_frame_header hdr; u32 slot; u32 reserved; u64 offset;})`)
+   behaves like `read()` (same frame choice, blocking, `-EAGAIN` with
+   `O_NONBLOCK`, drops counted) but returns where the pixels are in the
+   mapping and *pins* that slot: the capture writes only unpinned slots, so
+   the frame stays unchanged until `VCMIRROR_IOC_RELEASE_FRAME`
+   (`_IO('V', 9)`), the next `ACQUIRE_FRAME`, or close. One pin per open
+   file. `-ENODATA` where `read()` would return EOF.
+
+The ring memory is reference-counted: a mapping keeps it alive after
+DISCONNECT frees the ring (it then shows no new frames; map again after the
+next START). If every slot is pinned, a capture tick is lost (a timestamp
+gap). Neither interface needs write access.
+
 ##### Poll Interface
 
 | Event | Meaning |
@@ -195,11 +218,14 @@ no clients and no recording, which closes the device and so unplugs the
 monitor.
 
 Recordings are encoded live by an `ffmpeg` child process fed raw frames on
-stdin (raw 4K frames are ~1 GB/s: too much for disk). The output is
+stdin (raw 4K frames are ~1 GB/s: too much for disk). Frames come from the
+mmap'ed ring (ACQUIRE_FRAME), so each one is copied once in userspace, into
+a 1 MiB pipe; at 4K30 the daemon uses ~10% of one core (it was 13% with
+`read()` and the default 64 KiB pipe). The output is
 constant 30 fps: each frame is placed on the kernel's tick grid (see Frame
 timing) and ticks without a frame (overwritten because the encoder was
-behind, or skipped by the kernel) are filled by repeating the previous
-frame, so a recording's duration matches wall-clock time minus pauses.
+behind, or skipped by the kernel) are filled by repeating the frame after
+the gap (the one before is no longer pinned), so a recording's duration matches wall-clock time minus pauses.
 
 | Mode | Codec / container | Colour |
 |------|-------------------|--------|

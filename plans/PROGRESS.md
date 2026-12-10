@@ -279,3 +279,26 @@ Also: `prlctl exec` round-trips are expensive. Batch queries into single shell i
 |----------|--------|-----------|
 | PRIME import | Own buffers only | Capture is a CPU read; another GPU's buffer has no reliable CPU view. Costs the compositor a copy per frame, which it was going to need for correct capture anyway. |
 
+---
+
+## 2026-12-10 — systemd unit, mmap ring
+
+### What Happened
+
+- systemd user unit vcrrr-daemon.service (Type=dbus) behind D-Bus
+  activation; logs in the user journal.
+- Ring rewritten for zero-copy reading: one vmalloc_user area, reference
+  counted (ring, mappings, copying readers), slots pinned by readers, the
+  capture writes the oldest unpinned slot; RING_INFO / ACQUIRE_FRAME /
+  RELEASE_FRAME ioctls; read() kept (pins a slot just while copying).
+- Daemon reads frames in place through the mapping. Measured daemon CPU for
+  10 s of 4K: 13% of a core with read(); 12% with mmap alone; ~10% after
+  also raising ffmpeg's pipe from 64 KiB to 1 MiB (the pipe write, ~500
+  round trips per 33 MB frame at 64 KiB, was the bigger cost).
+- clang-tidy caught a contract hole: the frame-taking helper forwarded
+  wait_event_interruptible()'s int, so a (never actually returned) positive
+  value would have been read as a slot index with an uninitialized header.
+- Capture test covers the mmap path: refused writable/wrong-size maps, a
+  pinned slot byte-identical for 400 ms while 12 frames were captured
+  around it, old mapping readable after DISCONNECT.
+

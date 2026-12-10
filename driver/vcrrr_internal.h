@@ -15,7 +15,7 @@
 #include <linux/poll.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
-#include <linux/rwsem.h>
+#include <linux/kref.h>
 #include <linux/workqueue.h>
 #include <drm/drm_rect.h>
 
@@ -32,36 +32,56 @@
 #define VCMIRROR_MAX_FRAME_BYTES \
 	((size_t)VCMIRROR_DEFAULT_WIDTH * VCMIRROR_DEFAULT_HEIGHT * 4)
 
+/* Bytes per ring slot: the largest frame, page aligned for mmap. */
+#define VCMIRROR_SLOT_BYTES  PAGE_ALIGN(VCMIRROR_MAX_FRAME_BYTES)
+
 /**
- * struct vcrrr_ring_slot — one captured frame.
+ * struct vcrrr_ring_buf — the ring's pixel memory, one vmalloc_user area
+ * of VCMIRROR_RING_SLOTS slots that readers can mmap. Reference counted:
+ * the ring holds one while allocated, every mapping one, and read() one
+ * while copying, so DISCONNECT freeing the ring never pulls memory out from
+ * under a mapping.
+ */
+struct vcrrr_ring_buf {
+	struct kref ref;
+	void *mem;
+};
+
+/**
+ * struct vcrrr_ring_slot — metadata of one slot (ring->lock).
  *
- * sem: the producer holds it for writing while filling the slot; readers
- * hold it for reading while copying out, then check seq still matches the
- * frame they wanted (the slot may have been reused before they got it).
+ * A slot is either empty (seq 0), being written by the capture (writing),
+ * or holds frame seq. pins counts readers using it (read() while copying,
+ * an open file between ACQUIRE_FRAME and release); the capture writes only
+ * unpinned slots, so a pinned frame never changes.
  */
 struct vcrrr_ring_slot {
-	struct rw_semaphore sem;
-	void *data;                      /* VCMIRROR_MAX_FRAME_BYTES, vmalloc */
-	struct vcrrr_frame_header hdr;   /* valid when seq != 0 */
-	u64 seq;                         /* frame in this slot, 0 = none */
+	struct vcrrr_frame_header hdr;
+	u64 seq;
+	u32 pins;
+	bool writing;
 };
 
 /**
  * struct vcrrr_ring — single producer (capture work), many readers.
  *
- * Frame seq numbers start at 1 and never repeat; frame n lives in
- * slots[n % VCMIRROR_RING_SLOTS]. Readable frames are
- * [max(first_seq, seq - SLOTS + 1), seq].
+ * Frame seq numbers start at 1 and never repeat. The capture writes each
+ * frame into the unpinned slot holding the oldest frame (or an empty one).
+ * A reader gets the oldest frame with seq >= what it wants. gen changes
+ * whenever the memory is replaced, so a pin taken on an older ring is
+ * never released against a newer one.
  */
 struct vcrrr_ring {
 	struct vcrrr_ring_slot slots[VCMIRROR_RING_SLOTS];
-	bool allocated;              /* slot data exists (dev->lock) */
-	spinlock_t lock;             /* protects the fields below */
+	spinlock_t lock;             /* protects everything below */
+	struct vcrrr_ring_buf *buf;  /* NULL when not allocated */
+	u64 gen;
 	u64 seq;                     /* newest frame produced, 0 = none */
 	u64 first_seq;               /* oldest frame of this recording */
 	bool active;                 /* START..STOP: readers wait, not EOF */
 	u64 frames_captured;         /* since START */
 	u32 dropped_frames;          /* skipped by slow readers, since START */
+	u32 busy_ticks;              /* ticks lost: every slot pinned */
 	wait_queue_head_t wq;        /* new frame, or capture stopped */
 };
 

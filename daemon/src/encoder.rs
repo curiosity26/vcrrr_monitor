@@ -8,6 +8,9 @@ use std::thread::JoinHandle;
 
 use anyhow::{bail, Context, Result};
 
+/// Size asked for the pipe into ffmpeg.
+const PIPE_BYTES: i32 = 1 << 20;
+
 /// How frames are encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeOptions {
@@ -106,6 +109,14 @@ impl Encoder {
             .spawn()
             .context("starting ffmpeg (is it installed?)")?;
         let stdin = child.stdin.take();
+        if let Some(pipe) = &stdin {
+            // A 33 MB frame through the default 64 KiB pipe is ~500
+            // write/wake round trips; 1 MiB (the unprivileged maximum by
+            // default) cuts that 16-fold. Best effort.
+            if let Err(e) = nix::fcntl::fcntl(pipe, nix::fcntl::FcntlArg::F_SETPIPE_SZ(PIPE_BYTES)) {
+                log::debug!("F_SETPIPE_SZ: {e}");
+            }
+        }
         let mut err = child.stderr.take().context("ffmpeg stderr")?;
         // Drain stderr so ffmpeg never blocks on it; keep the tail for errors.
         let stderr = std::thread::spawn(move || {

@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -113,6 +114,21 @@ static void save_bmp(const char *path, const struct vcrrr_frame_header *h,
 	printf("ok   saved %ux%u preview to %s\n", w, ht, path);
 }
 
+/* FNV-1a over a frame's pixels: detects any change to them. */
+static uint64_t checksum(const uint8_t *p, size_t n)
+{
+	uint64_t h = 1469598103934665603ull;
+	size_t i;
+
+	for (i = 0; i < n; i += 8) {
+		uint64_t w;
+
+		memcpy(&w, p + i, n - i >= 8 ? 8 : n - i);
+		h = (h ^ w) * 1099511628211ull;
+	}
+	return h;
+}
+
 /* Fraction of sampled pixels that differ from the first one. */
 static double variety(const struct vcrrr_frame_header *h, const uint8_t *px)
 {
@@ -133,14 +149,18 @@ int main(int argc, char **argv)
 	struct vcrrr_info info;
 	size_t bufsize;
 	uint8_t *buf;
-	int fd, fd2, i, bad = 0, skipped_ticks = 0;
+	int fd, fd2, fd3, i, bad = 0, skipped_ticks = 0;
+	struct vcrrr_ring_info ri;
+	struct vcrrr_frame_ref ref;
+	const uint8_t *ring = MAP_FAILED;
 	ssize_t n;
 	unsigned int waited;
 	uint64_t first_ts = 0, before_dropped;
 
 	fd = open(DEV_PATH, O_RDWR | O_CLOEXEC);
 	fd2 = open(DEV_PATH, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-	if (fd < 0 || fd2 < 0) {
+	fd3 = open(DEV_PATH, O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || fd2 < 0 || fd3 < 0) {
 		perror("open " DEV_PATH);
 		return 2;
 	}
@@ -155,6 +175,8 @@ int main(int argc, char **argv)
 	puts("== before START: no frames, EOF");
 	n = read(fd, buf, bufsize);
 	EXPECT(n == 0, "read before START -> %zd (EOF)", n);
+	EXPECT(ioctl(fd, VCMIRROR_IOC_RING_INFO, &ri) != 0 && errno == ENODATA,
+	       "RING_INFO before START -> ENODATA (no ring yet)");
 
 	puts("== CONNECT, wait for the compositor to light the monitor");
 	EXPECT(ioctl(fd, VCMIRROR_IOC_CONNECT) == 0, "CONNECT");
@@ -220,6 +242,50 @@ int main(int argc, char **argv)
 	n = read(fd, buf, VCMIRROR_FRAME_HEADER_SIZE + 16);
 	EXPECT(n < 0 && errno == EINVAL, "short read -> %s",
 	       n < 0 ? strerror(errno) : "data");
+
+	puts("== mmap ring + ACQUIRE_FRAME / RELEASE_FRAME");
+	EXPECT(ioctl(fd3, VCMIRROR_IOC_RING_INFO, &ri) == 0 &&
+	       ri.slots == VCMIRROR_RING_SLOTS_DEFAULT &&
+	       ri.slot_bytes >= info.max_frame_size &&
+	       ri.map_size == ri.slots * ri.slot_bytes,
+	       "RING_INFO: %u slots x %llu bytes", ri.slots,
+	       (unsigned long long)ri.slot_bytes);
+	{
+		void *w = mmap(NULL, ri.map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+
+		EXPECT(w == MAP_FAILED && errno == EPERM, "writable mapping refused");
+		w = mmap(NULL, ri.map_size - 4096, PROT_READ, MAP_SHARED, fd3, 0);
+		EXPECT(w == MAP_FAILED && errno == EINVAL, "wrong-size mapping refused");
+	}
+	ring = mmap(NULL, ri.map_size, PROT_READ, MAP_SHARED, fd3, 0);
+	EXPECT(ring != MAP_FAILED, "read-only mapping of the ring");
+	if (ring != MAP_FAILED &&
+	    ioctl(fd3, VCMIRROR_IOC_ACQUIRE_FRAME, &ref) == 0) {
+		const uint8_t *px = ring + ref.offset;
+		size_t bytes = (size_t)ref.hdr.stride * ref.hdr.height;
+		uint64_t sum = checksum(px, bytes), seq = ref.hdr.seq;
+		uint64_t before;
+
+		EXPECT(ref.hdr.magic == VCMIRROR_FRAME_MAGIC &&
+		       ref.offset == ref.slot * ri.slot_bytes && ref.reserved == 0,
+		       "ACQUIRE_FRAME: seq %llu in slot %u", (unsigned long long)seq,
+		       ref.slot);
+		EXPECT(variety(&ref.hdr, px) > 0.01, "mapped frame has content");
+		get_info(fd, &info);
+		before = info.frames_captured;
+		sleep_ms(400);
+		get_info(fd, &info);
+		EXPECT(checksum(px, bytes) == sum,
+		       "pinned slot unchanged for 400 ms while %llu frames were captured",
+		       (unsigned long long)(info.frames_captured - before));
+		EXPECT(info.frames_captured - before >= 8, "capture kept going around the pin");
+		EXPECT(ioctl(fd3, VCMIRROR_IOC_RELEASE_FRAME) == 0, "RELEASE_FRAME");
+		EXPECT(ioctl(fd3, VCMIRROR_IOC_ACQUIRE_FRAME, &ref) == 0 && ref.hdr.seq > seq,
+		       "next ACQUIRE_FRAME: seq %llu", (unsigned long long)ref.hdr.seq);
+	} else {
+		printf("FAIL ACQUIRE_FRAME: %s\n", strerror(errno));
+		failures++;
+	}
 
 	puts("== slow reader skips frames (ring holds 3)");
 	get_info(fd, &info);
@@ -287,8 +353,20 @@ int main(int argc, char **argv)
 	get_info(fd, &info);
 	EXPECT(!info.connected && !info.capturing, "connected=%u capturing=%u",
 	       info.connected, info.capturing);
+	EXPECT(ioctl(fd3, VCMIRROR_IOC_ACQUIRE_FRAME, &ref) != 0 && errno == ENODATA,
+	       "ACQUIRE_FRAME after DISCONNECT -> ENODATA");
+	if (ring != MAP_FAILED) {
+		/* The mapping keeps the old ring's memory alive: reading it
+		 * after DISCONNECT freed the ring must not fault. */
+		volatile const uint8_t *v = ring;
+
+		EXPECT(v[0] == v[0] && v[ri.map_size - 1] == v[ri.map_size - 1],
+		       "old mapping still readable after DISCONNECT");
+		EXPECT(munmap((void *)ring, ri.map_size) == 0, "munmap");
+	}
 
 out:
+	close(fd3);
 	close(fd2);
 	close(fd);
 	free(buf);

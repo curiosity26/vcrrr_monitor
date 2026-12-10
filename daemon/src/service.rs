@@ -403,7 +403,7 @@ impl Monitor {
         let dev = st.device.as_ref().expect("checked");
         dev.start().map_err(err_chain)?;
         let wait_until = st.connected_at.and_then(|t| content_deadline(opts.wait_for_content, t));
-        let rec = match Recording::spawn(reader, enc, info.fps, info.max_frame_size, path.clone(), wait_until) {
+        let rec = match Recording::spawn(reader, enc, info.fps, path.clone(), wait_until) {
             Ok(r) => r,
             Err(e) => {
                 let _ = dev.stop();

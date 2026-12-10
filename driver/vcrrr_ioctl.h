@@ -79,9 +79,45 @@ struct vcrrr_info {
 				 * max_frame_size always fits one frame */
 };
 
+/**
+ * struct vcrrr_ring_info — returned by VCMIRROR_IOC_RING_INFO: how to mmap
+ * the ring. Valid once a START allocated it (-ENODATA before).
+ */
+struct vcrrr_ring_info {
+	__u64 map_size;    /* mmap() exactly this many bytes at offset 0 */
+	__u64 slot_bytes;  /* distance between slots (page aligned) */
+	__u32 slots;       /* number of slots */
+	__u32 reserved;    /* 0 */
+};
+
+/**
+ * struct vcrrr_frame_ref — returned by VCMIRROR_IOC_ACQUIRE_FRAME: the next
+ * frame, left in the ring instead of copied out. Its pixels are at
+ * `offset` in the ring mapping, `hdr.stride * hdr.height` bytes, and stay
+ * unchanged until RELEASE_FRAME, the next ACQUIRE_FRAME, or close.
+ */
+struct vcrrr_frame_ref {
+	struct vcrrr_frame_header hdr;
+	__u32 slot;        /* ring slot holding the pixels */
+	__u32 reserved;    /* 0 */
+	__u64 offset;      /* of the pixels in the mapping: slot * slot_bytes */
+};
+
 /*
- * Ioctl definitions. Everything but GET_INFO needs the device open for
- * writing (-EBADF otherwise).
+ * Zero-copy reading. After START, mmap() the ring read-only (PROT_READ,
+ * MAP_SHARED, offset 0, length vcrrr_ring_info.map_size). ACQUIRE_FRAME
+ * then behaves like read() (blocks, -EAGAIN with O_NONBLOCK, picks the same
+ * next frame, counts the same drops) but pins the frame's slot for this
+ * open file instead of copying: the capture skips pinned slots. Each open
+ * file pins at most one slot; -ENODATA where read() would return EOF. A
+ * mapping stays valid (the memory stays allocated) until munmap, even
+ * after DISCONNECT frees the ring, but then shows no new frames: map again
+ * after the next START.
+ */
+
+/*
+ * Ioctl definitions. GET_INFO, RING_INFO, ACQUIRE_FRAME and RELEASE_FRAME
+ * work on any open; the others need it open for writing (-EBADF otherwise).
  *
  * CONNECT plugs the virtual monitor in: the DRM connector reports connected
  * and a hotplug uevent tells the compositor. The calling open file owns the
@@ -111,5 +147,8 @@ struct vcrrr_info {
 #define VCMIRROR_IOC_RESUME      _IO(VCMIRROR_IOC_MAGIC, 5)
 #define VCMIRROR_IOC_CONNECT     _IO(VCMIRROR_IOC_MAGIC, 6)
 #define VCMIRROR_IOC_DISCONNECT  _IO(VCMIRROR_IOC_MAGIC, 7)
+#define VCMIRROR_IOC_ACQUIRE_FRAME _IOR(VCMIRROR_IOC_MAGIC, 8, struct vcrrr_frame_ref)
+#define VCMIRROR_IOC_RELEASE_FRAME _IO(VCMIRROR_IOC_MAGIC, 9)
+#define VCMIRROR_IOC_RING_INFO   _IOR(VCMIRROR_IOC_MAGIC, 10, struct vcrrr_ring_info)
 
 #endif /* _VCMIRROR_IOCTL_H_ */

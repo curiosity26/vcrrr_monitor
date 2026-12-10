@@ -14,6 +14,8 @@
 #include <linux/iosys-map.h>
 #include <linux/ktime.h>
 #include <linux/miscdevice.h>
+#include <linux/kref.h>
+#include <linux/mm.h>
 #include <linux/minmax.h>
 #include <linux/mutex.h>
 #include <linux/poll.h>
@@ -38,109 +40,154 @@ static_assert(sizeof(struct vcrrr_frame_header) == VCMIRROR_FRAME_HEADER_SIZE);
 static_assert(sizeof(struct vcrrr_info) == 48);
 static_assert(VCMIRROR_MAX_FRAME_BYTES <= U32_MAX);
 
+static_assert(sizeof(struct vcrrr_frame_ref) == 56);
+static_assert(sizeof(struct vcrrr_ring_info) == 24);
+
 /* Per open file. */
 struct vcrrr_file {
 	struct vcrrr_device *dev;
-	struct mutex read_lock;  /* serializes read() on this file */
+	struct mutex read_lock;  /* serializes read()/ACQUIRE/RELEASE */
 	u64 next_seq;            /* next frame this reader wants; 0 = oldest */
+	int pinned_slot;         /* slot pinned by ACQUIRE_FRAME, -1 = none */
+	u64 pinned_gen;          /* ring->gen when it was pinned */
 };
 
 /* ---------------------------------------------------------------------------
  * Ring buffer
  * --------------------------------------------------------------------------- */
 
+static void vcrrr_ring_buf_release(struct kref *ref)
+{
+	struct vcrrr_ring_buf *buf = container_of(ref, struct vcrrr_ring_buf, ref);
+
+	vfree(buf->mem);
+	kfree(buf);
+}
+
+static void vcrrr_ring_buf_put(struct vcrrr_ring_buf *buf)
+{
+	kref_put(&buf->ref, vcrrr_ring_buf_release);
+}
+
+/* Caller holds ring->lock. Forgets every frame and pin. */
+static void vcrrr_ring_reset_slots_locked(struct vcrrr_ring *ring)
+{
+	memset(ring->slots, 0, sizeof(ring->slots));
+}
+
 /* Caller holds dev->lock, capture stopped. */
 static int vcrrr_ring_alloc(struct vcrrr_ring *ring)
 {
-	size_t i;
+	struct vcrrr_ring_buf *buf;
 
-	for (i = 0; i < ARRAY_SIZE(ring->slots); i++) {
-		void *data = vmalloc(VCMIRROR_MAX_FRAME_BYTES);
-
-		if (!data)
-			goto err;
-		down_write(&ring->slots[i].sem);
-		ring->slots[i].data = data;
-		ring->slots[i].seq = 0;
-		up_write(&ring->slots[i].sem);
+	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	/* Zeroed, and VM_USERMAP for remap_vmalloc_range(). */
+	buf->mem = vmalloc_user(VCMIRROR_RING_SLOTS * VCMIRROR_SLOT_BYTES);
+	if (!buf->mem) {
+		kfree(buf);
+		return -ENOMEM;
 	}
-	ring->allocated = true;
+	kref_init(&buf->ref);
+
+	spin_lock(&ring->lock);
+	ring->buf = buf;
+	ring->gen++;
+	vcrrr_ring_reset_slots_locked(ring);
+	spin_unlock(&ring->lock);
 	return 0;
-
-err:
-	while (i--) {
-		down_write(&ring->slots[i].sem);
-		vfree(ring->slots[i].data);
-		ring->slots[i].data = NULL;
-		up_write(&ring->slots[i].sem);
-	}
-	return -ENOMEM;
 }
 
 /*
- * Caller holds dev->lock, capture stopped. Makes every frame unreadable
- * first, so a reader never picks a slot that is about to go away; the
- * write lock waits out readers already copying.
+ * Caller holds dev->lock, capture stopped. Ends every frame and pin; the
+ * memory goes when the last mapping or copying reader lets go of it.
  */
 static void vcrrr_ring_free(struct vcrrr_ring *ring)
 {
-	size_t i;
-
-	if (!ring->allocated)
-		return;
+	struct vcrrr_ring_buf *buf;
 
 	spin_lock(&ring->lock);
+	buf = ring->buf;
+	ring->buf = NULL;
+	ring->gen++;
 	ring->first_seq = ring->seq + 1;
 	ring->active = false;
+	vcrrr_ring_reset_slots_locked(ring);
 	spin_unlock(&ring->lock);
 	wake_up_interruptible_all(&ring->wq);
 
-	for (i = 0; i < ARRAY_SIZE(ring->slots); i++) {
-		down_write(&ring->slots[i].sem);
-		vfree(ring->slots[i].data);
-		ring->slots[i].data = NULL;
-		ring->slots[i].seq = 0;
-		up_write(&ring->slots[i].sem);
-	}
-	ring->allocated = false;
-}
-
-/* Caller holds ring->lock. True if this reader has a frame to read. */
-static bool vcrrr_ring_has_frame_locked(const struct vcrrr_ring *ring,
-					const struct vcrrr_file *vf)
-{
-	return ring->seq != 0 && ring->seq >= ring->first_seq &&
-	       ring->seq >= vf->next_seq;
+	if (buf)
+		vcrrr_ring_buf_put(buf);
 }
 
 /*
- * Caller holds ring->lock. Picks the frame this reader gets next: the one it
- * asked for, or the oldest still in the ring if that one was overwritten
- * (the skipped frames count as dropped). Advances next_seq past the skip.
+ * Caller holds ring->lock. The slot with the oldest frame this reader may
+ * read next (seq >= what it wants, not being written), or -1.
  */
-static bool vcrrr_ring_next_locked(struct vcrrr_ring *ring,
-				   struct vcrrr_file *vf, u64 *want)
+static int vcrrr_ring_find_locked(const struct vcrrr_ring *ring,
+				  const struct vcrrr_file *vf)
 {
-	u64 oldest, w;
+	u64 want = max(vf->next_seq, ring->first_seq);
+	int i, best = -1;
 
-	if (!vcrrr_ring_has_frame_locked(ring, vf))
-		return false;
+	if (!ring->buf)
+		return -1;
+	for (i = 0; i < VCMIRROR_RING_SLOTS; i++) {
+		const struct vcrrr_ring_slot *s = &ring->slots[i];
 
-	oldest = ring->seq >= VCMIRROR_RING_SLOTS ?
-		 ring->seq - VCMIRROR_RING_SLOTS + 1 : 1;
-	oldest = max(oldest, ring->first_seq);
-	w = max(vf->next_seq, oldest);
+		if (s->writing || s->seq == 0 || s->seq < want)
+			continue;
+		if (best < 0 || s->seq < ring->slots[best].seq)
+			best = i;
+	}
+	return best;
+}
 
-	/* Only frames of this recording that this reader missed are drops. */
-	if (vf->next_seq >= ring->first_seq && w > vf->next_seq) {
-		u64 skipped = w - vf->next_seq;
+/*
+ * Caller holds ring->lock. Picks this reader's next frame, pins its slot
+ * and advances next_seq past it. Frames of this recording that it missed
+ * (overwritten before it got to them) count as dropped. -1 if none.
+ */
+static int vcrrr_ring_take_locked(struct vcrrr_ring *ring,
+				  struct vcrrr_file *vf)
+{
+	int i = vcrrr_ring_find_locked(ring, vf);
+	u64 seq;
+
+	if (i < 0)
+		return -1;
+	seq = ring->slots[i].seq;
+	if (vf->next_seq >= ring->first_seq && seq > vf->next_seq) {
+		u64 skipped = seq - vf->next_seq;
 
 		ring->dropped_frames = (u32)min_t(u64, U32_MAX,
 						  ring->dropped_frames + skipped);
 	}
-	vf->next_seq = w;
-	*want = w;
-	return true;
+	ring->slots[i].pins++;
+	vf->next_seq = seq + 1;
+	return i;
+}
+
+/* Caller holds ring->lock. Unpins slot i if the ring is still generation gen. */
+static void vcrrr_ring_unpin_locked(struct vcrrr_ring *ring, int i, u64 gen)
+{
+	if (gen == ring->gen && ring->slots[i].pins)
+		ring->slots[i].pins--;
+}
+
+/* Drops the slot this file pinned with ACQUIRE_FRAME, if any. */
+static void vcrrr_file_unpin(struct vcrrr_file *vf)
+{
+	struct vcrrr_ring *ring = &vf->dev->ring;
+
+	if (vf->pinned_slot < 0)
+		return;
+	spin_lock(&ring->lock);
+	vcrrr_ring_unpin_locked(ring, vf->pinned_slot, vf->pinned_gen);
+	spin_unlock(&ring->lock);
+	vf->pinned_slot = -1;
+	/* A slot freed up: the capture may use it, nothing for readers. */
 }
 
 /* ---------------------------------------------------------------------------
@@ -175,28 +222,47 @@ static void vcrrr_capture_begin(struct vcrrr_device *dev)
 		      HRTIMER_MODE_ABS);
 }
 
-/* Copies the visible source rectangle of fb into slot (rows packed). */
-static void vcrrr_copy_frame(struct vcrrr_ring_slot *slot,
-			     const struct iosys_map *src, unsigned int pitch,
-			     u32 x, u32 y, u32 width, u32 height)
+/* Copies the visible source rectangle of fb to dst (rows packed). */
+static void vcrrr_copy_frame(u8 *dst, const struct iosys_map *src,
+			     unsigned int pitch, u32 x, u32 y, u32 width,
+			     u32 height)
 {
 	size_t row_bytes = (size_t)width * 4;
 	size_t first = (size_t)y * pitch + (size_t)x * 4;
 	u32 row;
 
 	if (x == 0 && pitch == row_bytes) {
-		iosys_map_memcpy_from(slot->data, src, first,
-				      row_bytes * height);
+		iosys_map_memcpy_from(dst, src, first, row_bytes * height);
 		return;
 	}
 	for (row = 0; row < height; row++)
-		iosys_map_memcpy_from((u8 *)slot->data + row * row_bytes, src,
+		iosys_map_memcpy_from(dst + (size_t)row * row_bytes, src,
 				      first + (size_t)row * pitch, row_bytes);
 }
 
 /*
+ * Caller holds ring->lock. The slot the next frame goes to: unpinned, and
+ * empty or holding the oldest frame. -1 if every slot is pinned.
+ */
+static int vcrrr_ring_slot_for_write_locked(const struct vcrrr_ring *ring)
+{
+	int i, best = -1;
+
+	for (i = 0; i < VCMIRROR_RING_SLOTS; i++) {
+		const struct vcrrr_ring_slot *s = &ring->slots[i];
+
+		if (s->pins || s->writing)
+			continue;
+		if (best < 0 || s->seq < ring->slots[best].seq)
+			best = i;
+	}
+	return best;
+}
+
+/*
  * Never takes dev->lock: STOP/PAUSE/DISCONNECT hold it while waiting for
- * this work in cancel_work_sync(). The ring stays allocated until then.
+ * this work in cancel_work_sync(). The ring stays allocated until then, so
+ * ring->buf needs no reference here.
  */
 static void vcrrr_capture_work(struct work_struct *work)
 {
@@ -205,11 +271,12 @@ static void vcrrr_capture_work(struct work_struct *work)
 	struct iosys_map map[DRM_FORMAT_MAX_PLANES];
 	struct iosys_map data[DRM_FORMAT_MAX_PLANES];
 	struct vcrrr_ring *ring = &dev->ring;
-	struct vcrrr_ring_slot *slot;
 	struct drm_framebuffer *fb;
 	u32 x, y, width, height;
 	size_t frame_bytes;
 	u64 seq, tick_ns;
+	u8 *dst;
+	int i;
 
 	/* The tick this run was queued for (or a later one, if it waited). */
 	tick_ns = (u64)atomic64_read(&dev->tick_ns);
@@ -240,36 +307,43 @@ static void vcrrr_capture_work(struct work_struct *work)
 
 	/* Single producer: nobody else advances ring->seq. */
 	spin_lock(&ring->lock);
-	seq = ring->seq + 1;
-	spin_unlock(&ring->lock);
-	slot = &ring->slots[seq % VCMIRROR_RING_SLOTS];
-
-	down_write(&slot->sem);
-	if (slot->data) {
-		vcrrr_copy_frame(slot, &data[0], fb->pitches[0], x, y, width,
-				 height);
-		slot->hdr = (struct vcrrr_frame_header){
-			.magic = VCMIRROR_FRAME_MAGIC,
-			.width = width,
-			.height = height,
-			.stride = width * 4,
-			.seq = seq,
-			.timestamp_ns = tick_ns,
-			.pixel_format = DRM_FORMAT_XRGB8888,
-			/* Consumed only by a frame that is actually produced. */
-			.flags = atomic_xchg(&dev->discont, 0) ?
-				 VCMIRROR_FRAME_DISCONT : 0,
-		};
-		slot->seq = seq;
+	i = ring->buf ? vcrrr_ring_slot_for_write_locked(ring) : -1;
+	if (i < 0) {
+		/* Every slot pinned: this tick is lost (a timestamp gap). */
+		ring->busy_ticks++;
+		spin_unlock(&ring->lock);
+		goto end;
 	}
-	up_write(&slot->sem);
+	/* Readers stop seeing the old frame in it from here on. */
+	ring->slots[i].seq = 0;
+	ring->slots[i].writing = true;
+	seq = ring->seq + 1;
+	dst = (u8 *)ring->buf->mem + (size_t)i * VCMIRROR_SLOT_BYTES;
+	spin_unlock(&ring->lock);
+
+	vcrrr_copy_frame(dst, &data[0], fb->pitches[0], x, y, width, height);
 
 	spin_lock(&ring->lock);
+	ring->slots[i].hdr = (struct vcrrr_frame_header){
+		.magic = VCMIRROR_FRAME_MAGIC,
+		.width = width,
+		.height = height,
+		.stride = width * 4,
+		.seq = seq,
+		.timestamp_ns = tick_ns,
+		.pixel_format = DRM_FORMAT_XRGB8888,
+		/* Consumed only by a frame that is actually produced. */
+		.flags = atomic_xchg(&dev->discont, 0) ?
+			 VCMIRROR_FRAME_DISCONT : 0,
+	};
+	ring->slots[i].seq = seq;
+	ring->slots[i].writing = false;
 	ring->seq = seq;
 	ring->frames_captured++;
 	spin_unlock(&ring->lock);
 	wake_up_interruptible_all(&ring->wq);
 
+end:
 	drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
 unmap:
 	drm_gem_fb_vunmap(fb, map);
@@ -376,7 +450,7 @@ static int vcrrr_capture_start(struct vcrrr_device *dev)
 		ret = -EBUSY;
 		goto out;
 	}
-	if (!dev->ring.allocated) {
+	if (!dev->ring.buf) {
 		ret = vcrrr_ring_alloc(&dev->ring);
 		if (ret)
 			goto out;
@@ -387,6 +461,7 @@ static int vcrrr_capture_start(struct vcrrr_device *dev)
 	dev->ring.first_seq = dev->ring.seq + 1;
 	dev->ring.frames_captured = 0;
 	dev->ring.dropped_frames = 0;
+	dev->ring.busy_ticks = 0;
 	dev->ring.active = true;
 	spin_unlock(&dev->ring.lock);
 
@@ -487,13 +562,31 @@ static int vcrrr_get_info(struct vcrrr_device *dev, void __user *uarg)
  * File operations
  * --------------------------------------------------------------------------- */
 
+static int vcrrr_ring_info(struct vcrrr_device *dev, void __user *uarg);
+static int vcrrr_acquire_frame(struct file *filp, struct vcrrr_file *vf,
+			       void __user *uarg);
+
 static long vcrrr_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct vcrrr_file *vf = filp->private_data;
 	struct vcrrr_device *dev = vf->dev;
 
-	if (cmd == VCMIRROR_IOC_GET_INFO)
+	switch (cmd) {
+	case VCMIRROR_IOC_GET_INFO:
 		return vcrrr_get_info(dev, (void __user *)arg);
+	case VCMIRROR_IOC_RING_INFO:
+		return vcrrr_ring_info(dev, (void __user *)arg);
+	case VCMIRROR_IOC_ACQUIRE_FRAME:
+		return vcrrr_acquire_frame(filp, vf, (void __user *)arg);
+	case VCMIRROR_IOC_RELEASE_FRAME:
+		if (mutex_lock_interruptible(&vf->read_lock))
+			return -ERESTARTSYS;
+		vcrrr_file_unpin(vf);
+		mutex_unlock(&vf->read_lock);
+		return 0;
+	default:
+		break;
+	}
 
 	/* Every other command changes state: require a writable open. */
 	switch (cmd) {
@@ -533,67 +626,196 @@ static bool vcrrr_readable(struct vcrrr_ring *ring, struct vcrrr_file *vf)
 	bool ret;
 
 	spin_lock(&ring->lock);
-	ret = vcrrr_ring_has_frame_locked(ring, vf) || !ring->active;
+	ret = vcrrr_ring_find_locked(ring, vf) >= 0 || !ring->active;
 	spin_unlock(&ring->lock);
 	return ret;
 }
 
-/* Copies one frame out. Caller holds vf->read_lock. */
-static ssize_t vcrrr_read_frame(struct file *filp, struct vcrrr_file *vf,
-				char __user *buf, size_t count)
+/*
+ * Waits for this reader's next frame and pins its slot. Returns the slot,
+ * 0.. ; -ENODATA at end of stream (not capturing and drained); -EAGAIN
+ * (O_NONBLOCK) or -ERESTARTSYS. With buf, also takes a reference on the
+ * ring memory (for read(), which copies from it after unlocking); *gen and
+ * *hdr describe the pinned frame.
+ */
+static int vcrrr_take_frame(struct file *filp, struct vcrrr_file *vf,
+			    struct vcrrr_ring_buf **buf, u64 *gen,
+			    struct vcrrr_frame_header *hdr)
 {
 	struct vcrrr_ring *ring = &vf->dev->ring;
 
 	for (;;) {
-		struct vcrrr_ring_slot *slot;
-		size_t pixels, total;
-		bool have, active;
-		u64 want = 0;
-		int ret;
+		bool active;
+		int i, ret;
 
 		spin_lock(&ring->lock);
-		have = vcrrr_ring_next_locked(ring, vf, &want);
+		i = vcrrr_ring_take_locked(ring, vf);
 		active = ring->active;
+		if (i >= 0) {
+			*hdr = ring->slots[i].hdr;
+			*gen = ring->gen;
+			if (buf) {
+				*buf = ring->buf;
+				kref_get(&(*buf)->ref);
+			}
+		}
 		spin_unlock(&ring->lock);
+		if (i >= 0)
+			return i;
 
-		if (!have) {
-			if (!active)
-				return 0;
-			if (filp->f_flags & O_NONBLOCK)
-				return -EAGAIN;
-			ret = wait_event_interruptible(ring->wq,
-						       vcrrr_readable(ring, vf));
-			if (ret)
-				return ret;
-			continue;
-		}
-
-		slot = &ring->slots[want % VCMIRROR_RING_SLOTS];
-		ret = down_read_killable(&slot->sem);
+		if (!active)
+			return -ENODATA;
+		if (filp->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		ret = wait_event_interruptible(ring->wq, vcrrr_readable(ring, vf));
+		/* Only ever 0 or -ERESTARTSYS; never let a value >= 0 through
+		 * without a pinned frame (callers treat >= 0 as a slot). */
 		if (ret)
-			return ret;
-		/* Overwritten (or freed) since we picked it: pick again. */
-		if (slot->seq != want || !slot->data) {
-			up_read(&slot->sem);
-			continue;
-		}
-
-		pixels = (size_t)slot->hdr.stride * slot->hdr.height;
-		total = sizeof(slot->hdr) + pixels;
-		if (count < total) {
-			up_read(&slot->sem);
-			return -EINVAL;
-		}
-		if (copy_to_user(buf, &slot->hdr, sizeof(slot->hdr)) ||
-		    copy_to_user(buf + sizeof(slot->hdr), slot->data, pixels)) {
-			up_read(&slot->sem);
-			return -EFAULT;
-		}
-		up_read(&slot->sem);
-
-		vf->next_seq = want + 1;
-		return (ssize_t)total;
+			return -ERESTARTSYS;
 	}
+}
+
+/* Copies one frame out. Caller holds vf->read_lock. */
+static ssize_t vcrrr_read_frame(struct file *filp, struct vcrrr_file *vf,
+				char __user *ubuf, size_t count)
+{
+	struct vcrrr_ring *ring = &vf->dev->ring;
+	struct vcrrr_frame_header hdr;
+	struct vcrrr_ring_buf *buf;
+	size_t pixels, total;
+	ssize_t ret;
+	u64 gen;
+	int i;
+
+	i = vcrrr_take_frame(filp, vf, &buf, &gen, &hdr);
+	if (i == -ENODATA)
+		return 0;
+	if (i < 0)
+		return i;
+
+	pixels = (size_t)hdr.stride * hdr.height;
+	total = sizeof(hdr) + pixels;
+	if (count < total) {
+		/* Not consumed: the reader may retry with a larger buffer. */
+		vf->next_seq = hdr.seq;
+		ret = -EINVAL;
+	} else if (copy_to_user(ubuf, &hdr, sizeof(hdr)) ||
+		   copy_to_user(ubuf + sizeof(hdr),
+				(u8 *)buf->mem + (size_t)i * VCMIRROR_SLOT_BYTES,
+				pixels)) {
+		ret = -EFAULT;
+	} else {
+		ret = (ssize_t)total;
+	}
+
+	spin_lock(&ring->lock);
+	vcrrr_ring_unpin_locked(ring, i, gen);
+	spin_unlock(&ring->lock);
+	vcrrr_ring_buf_put(buf);
+	return ret;
+}
+
+/* ACQUIRE_FRAME: like read(), but pins the frame in the ring instead. */
+static int vcrrr_acquire_frame(struct file *filp, struct vcrrr_file *vf,
+			       void __user *uarg)
+{
+	struct vcrrr_frame_ref ref;
+	u64 gen;
+	int i;
+
+	if (mutex_lock_interruptible(&vf->read_lock))
+		return -ERESTARTSYS;
+	/* One pin per file: the previous frame is done with. */
+	vcrrr_file_unpin(vf);
+	i = vcrrr_take_frame(filp, vf, NULL, &gen, &ref.hdr);
+	if (i >= 0) {
+		vf->pinned_slot = i;
+		vf->pinned_gen = gen;
+	}
+	mutex_unlock(&vf->read_lock);
+	if (i < 0)
+		return i;
+
+	ref.slot = (u32)i;
+	ref.reserved = 0;
+	ref.offset = (u64)i * VCMIRROR_SLOT_BYTES;
+	if (copy_to_user(uarg, &ref, sizeof(ref)))
+		return -EFAULT;
+	return 0;
+}
+
+static int vcrrr_ring_info(struct vcrrr_device *dev, void __user *uarg)
+{
+	struct vcrrr_ring_info ri = {
+		.map_size = (u64)VCMIRROR_RING_SLOTS * VCMIRROR_SLOT_BYTES,
+		.slot_bytes = VCMIRROR_SLOT_BYTES,
+		.slots = VCMIRROR_RING_SLOTS,
+		.reserved = 0,
+	};
+	bool allocated;
+
+	spin_lock(&dev->ring.lock);
+	allocated = dev->ring.buf != NULL;
+	spin_unlock(&dev->ring.lock);
+	if (!allocated)
+		return -ENODATA;
+	if (copy_to_user(uarg, &ri, sizeof(ri)))
+		return -EFAULT;
+	return 0;
+}
+
+/* Each mapping holds a reference on the ring memory it maps. */
+static void vcrrr_vm_open(struct vm_area_struct *vma)
+{
+	struct vcrrr_ring_buf *buf = vma->vm_private_data;
+
+	kref_get(&buf->ref);
+}
+
+static void vcrrr_vm_close(struct vm_area_struct *vma)
+{
+	vcrrr_ring_buf_put(vma->vm_private_data);
+}
+
+static const struct vm_operations_struct vcrrr_vm_ops = {
+	.open = vcrrr_vm_open,
+	.close = vcrrr_vm_close,
+};
+
+/* Read-only mapping of the whole ring (see vcrrr_ioctl.h). */
+static int vcrrr_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct vcrrr_file *vf = filp->private_data;
+	struct vcrrr_ring *ring = &vf->dev->ring;
+	size_t size = vma->vm_end - vma->vm_start;
+	struct vcrrr_ring_buf *buf;
+	int ret;
+
+	if (vma->vm_flags & VM_WRITE)
+		return -EPERM;
+	if (vma->vm_pgoff != 0 ||
+	    size != (size_t)VCMIRROR_RING_SLOTS * VCMIRROR_SLOT_BYTES)
+		return -EINVAL;
+
+	spin_lock(&ring->lock);
+	buf = ring->buf;
+	if (buf)
+		kref_get(&buf->ref);
+	spin_unlock(&ring->lock);
+	if (!buf)
+		return -ENODATA;
+
+	/* Never writable, not even after mprotect(). */
+	vm_flags_clear(vma, VM_MAYWRITE);
+	ret = remap_vmalloc_range(vma, buf->mem, 0);
+	if (ret) {
+		vcrrr_ring_buf_put(buf);
+		return ret;
+	}
+	/* The reference taken above belongs to this vma: vm_ops->close drops it. */
+	vma->vm_private_data = buf;
+	vma->vm_ops = &vcrrr_vm_ops;
+	return 0;
 }
 
 static ssize_t vcrrr_read(struct file *filp, char __user *buf, size_t count,
@@ -629,6 +851,7 @@ static int vcrrr_open(struct inode *inode, struct file *filp)
 	if (!vf)
 		return -ENOMEM;
 	vf->dev = container_of(misc, struct vcrrr_device, misc);
+	vf->pinned_slot = -1;
 	mutex_init(&vf->read_lock);
 	filp->private_data = vf;
 	return stream_open(inode, filp);
@@ -639,6 +862,8 @@ static int vcrrr_release(struct inode *inode, struct file *filp)
 	struct vcrrr_file *vf = filp->private_data;
 	struct vcrrr_device *dev = vf->dev;
 	bool unplugged = false;
+
+	vcrrr_file_unpin(vf);
 
 	/* Last close of the owning file unplugs the monitor (crash-safe). */
 	mutex_lock(&dev->lock);
@@ -660,6 +885,7 @@ static const struct file_operations vcrrr_fops = {
 	.release = vcrrr_release,
 	.read = vcrrr_read,
 	.poll = vcrrr_poll,
+	.mmap = vcrrr_mmap,
 	.unlocked_ioctl = vcrrr_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
 };
@@ -677,13 +903,10 @@ static const struct file_operations vcrrr_fops = {
  */
 int vcrrr_capture_init(struct vcrrr_device *dev)
 {
-	size_t i;
 	int ret;
 
 	spin_lock_init(&dev->ring.lock);
 	init_waitqueue_head(&dev->ring.wq);
-	for (i = 0; i < ARRAY_SIZE(dev->ring.slots); i++)
-		init_rwsem(&dev->ring.slots[i].sem);
 
 	hrtimer_setup(&dev->capture_timer, vcrrr_capture_tick, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_ABS);

@@ -175,6 +175,11 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
 - systemd user unit ✅: D-Bus activation goes through vcrrr-daemon.service
   (Type=dbus); `journalctl --user -u vcrrr-daemon`
 
+- mmap'ed ring ✅: one vmalloc_user area (kref'd: ring + mappings), slots
+  pinned by ACQUIRE_FRAME, capture writes the oldest unpinned slot; daemon
+  reads in place and pipes to ffmpeg through a 1 MiB pipe: 13% -> ~10% of
+  a core at 4K30, no 2 x 33 MB frame buffers
+
 ## Next Steps
-1. Capture cost: the 4K copy runs once in the kernel and once more in
-   read(); an mmap'ed ring would save one 33 MB copy per frame
+1. SET_MODE: let the daemon pick the monitor's resolution (e.g. to match
+   the main display for mirroring)

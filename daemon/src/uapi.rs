@@ -32,6 +32,7 @@ pub struct Info {
 const _: () = assert!(size_of::<Info>() == 48);
 
 /// struct vcrrr_frame_header, the start of every frame read().
+#[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
     pub magic: u32,
@@ -45,7 +46,9 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
-    /// Parses the native-endian header at the start of `b`.
+    /// Parses the native-endian header at the start of `b` by the kernel's
+    /// byte offsets. Test-only: it checks the #[repr(C)] layout above.
+    #[cfg(test)]
     pub fn parse(b: &[u8]) -> Option<Self> {
         let b = b.get(..FRAME_HEADER_SIZE)?;
         let u32_at = |o: usize| u32::from_ne_bytes(b[o..o + 4].try_into().unwrap());
@@ -77,6 +80,32 @@ impl FrameHeader {
     }
 }
 
+const _: () = assert!(size_of::<FrameHeader>() == FRAME_HEADER_SIZE);
+
+/// struct vcrrr_ring_info, from VCMIRROR_IOC_RING_INFO.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RingInfo {
+    pub map_size: u64,
+    pub slot_bytes: u64,
+    pub slots: u32,
+    pub reserved: u32,
+}
+
+const _: () = assert!(size_of::<RingInfo>() == 24);
+
+/// struct vcrrr_frame_ref, from VCMIRROR_IOC_ACQUIRE_FRAME.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FrameRef {
+    pub hdr: FrameHeader,
+    pub slot: u32,
+    pub reserved: u32,
+    pub offset: u64,
+}
+
+const _: () = assert!(size_of::<FrameRef>() == 56);
+
 const IOC_MAGIC: u8 = b'V';
 nix::ioctl_read!(get_info, IOC_MAGIC, 1, Info);
 nix::ioctl_none!(start, IOC_MAGIC, 2);
@@ -85,6 +114,9 @@ nix::ioctl_none!(pause, IOC_MAGIC, 4);
 nix::ioctl_none!(resume, IOC_MAGIC, 5);
 nix::ioctl_none!(connect, IOC_MAGIC, 6);
 nix::ioctl_none!(disconnect, IOC_MAGIC, 7);
+nix::ioctl_read!(acquire_frame, IOC_MAGIC, 8, FrameRef);
+nix::ioctl_none!(release_frame, IOC_MAGIC, 9);
+nix::ioctl_read!(ring_info, IOC_MAGIC, 10, RingInfo);
 
 #[cfg(test)]
 mod tests {
@@ -144,5 +176,9 @@ mod tests {
         let ior = (2u32 << 30) | (48 << 16) | ((IOC_MAGIC as u32) << 8) | 1;
         assert_eq!(nix::request_code_read!(IOC_MAGIC, 1, size_of::<Info>()) as u32, ior);
         assert_eq!(nix::request_code_none!(IOC_MAGIC, 6) as u32, ((IOC_MAGIC as u32) << 8) | 6);
+        // ACQUIRE_FRAME _IOR('V', 8, 56 bytes), RING_INFO _IOR('V', 10, 24 bytes).
+        let ior = |nr: u32, size: u32| (2u32 << 30) | (size << 16) | ((IOC_MAGIC as u32) << 8) | nr;
+        assert_eq!(nix::request_code_read!(IOC_MAGIC, 8, size_of::<FrameRef>()) as u32, ior(8, 56));
+        assert_eq!(nix::request_code_read!(IOC_MAGIC, 10, size_of::<RingInfo>()) as u32, ior(10, 24));
     }
 }

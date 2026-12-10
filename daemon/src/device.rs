@@ -1,13 +1,17 @@
 //! Safe wrapper around /dev/vcrrr_monitor.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::ffi::c_void;
+use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::ptr::NonNull;
 
 use anyhow::{Context, Result};
+use nix::errno::Errno;
+use nix::sys::mman::{self, MapFlags, ProtFlags};
 
-use crate::uapi::{self, FrameHeader, Info, FRAME_HEADER_SIZE};
+use crate::uapi::{self, FrameRef, Info, RingInfo};
 
 pub struct Device {
     file: File,
@@ -60,28 +64,77 @@ impl Device {
         self.simple(uapi::resume, "VCMIRROR_IOC_RESUME")
     }
 
-    /// Blocks for the next frame and reads it into `buf`, which must hold
-    /// FRAME_HEADER_SIZE + max_frame_size bytes. None at EOF (capture
-    /// stopped and drained, or the monitor was unplugged).
-    pub fn read_frame(&self, buf: &mut [u8]) -> Result<Option<FrameHeader>> {
-        let n = loop {
-            match (&self.file).read(buf) {
-                Ok(n) => break n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e).context("reading a frame"),
-            }
-        };
-        if n == 0 {
-            return Ok(None);
+    /// How to map the ring; None before the first START allocated it.
+    pub fn ring_info(&self) -> Result<Option<RingInfo>> {
+        let mut ri = RingInfo::default();
+        // SAFETY: RING_INFO writes one struct vcrrr_ring_info (size asserted).
+        match unsafe { uapi::ring_info(self.file.as_raw_fd(), &mut ri) } {
+            Ok(_) => Ok(Some(ri)),
+            Err(Errno::ENODATA) => Ok(None),
+            Err(e) => Err(e).context("VCMIRROR_IOC_RING_INFO"),
         }
-        let hdr = FrameHeader::parse(&buf[..n])
-            .with_context(|| format!("short frame read: {n} bytes"))?;
-        anyhow::ensure!(hdr.is_valid(), "unexpected frame header {hdr:?}");
+    }
+
+    /// Blocks for this reader's next frame and pins its ring slot (releasing
+    /// the previous one). None at end of stream (capture stopped and
+    /// drained, or the monitor unplugged).
+    pub fn acquire_frame(&self) -> Result<Option<FrameRef>> {
+        let mut r = FrameRef::default();
+        loop {
+            // SAFETY: ACQUIRE_FRAME writes one struct vcrrr_frame_ref.
+            match unsafe { uapi::acquire_frame(self.file.as_raw_fd(), &mut r) } {
+                Ok(_) => break,
+                Err(Errno::EINTR) => continue,
+                Err(Errno::ENODATA) => return Ok(None),
+                Err(e) => return Err(e).context("VCMIRROR_IOC_ACQUIRE_FRAME"),
+            }
+        }
+        anyhow::ensure!(r.hdr.is_valid(), "unexpected frame header {:?}", r.hdr);
+        Ok(Some(r))
+    }
+
+    /// Maps the ring read-only. Call after START (which allocates it).
+    pub fn map_ring(&self) -> Result<RingMap> {
+        let ri = self.ring_info()?.context("no ring to map: capture never started")?;
+        let len = usize::try_from(ri.map_size).context("ring size")?;
+        let nz = NonZeroUsize::new(len).context("empty ring")?;
+        // SAFETY: a fresh shared read-only mapping of our own fd; nothing
+        // else in this process aliases it, and it is unmapped in Drop.
+        let ptr = unsafe { mman::mmap(None, nz, ProtFlags::PROT_READ, MapFlags::MAP_SHARED, &self.file, 0) }
+            .context("mmap of the ring")?;
+        Ok(RingMap { ptr, len })
+    }
+}
+
+/// A read-only mapping of the kernel's frame ring.
+pub struct RingMap {
+    ptr: NonNull<c_void>,
+    len: usize,
+}
+
+// The mapping is plain read-only memory owned by this value.
+unsafe impl Send for RingMap {}
+
+impl RingMap {
+    /// The pixels of an acquired frame. Valid while the frame stays
+    /// acquired: the kernel does not write a pinned slot.
+    pub fn pixels(&self, r: &FrameRef) -> Result<&[u8]> {
+        let off = usize::try_from(r.offset).context("frame offset")?;
+        let len = r.hdr.pixel_bytes();
         anyhow::ensure!(
-            n == FRAME_HEADER_SIZE + hdr.pixel_bytes(),
-            "frame read returned {n} bytes, header says {}",
-            FRAME_HEADER_SIZE + hdr.pixel_bytes()
+            off.checked_add(len).is_some_and(|end| end <= self.len),
+            "frame at {off}+{len} outside the {}-byte ring mapping",
+            self.len
         );
-        Ok(Some(hdr))
+        // SAFETY: in bounds (checked above) of a live mapping; the slot is
+        // pinned by our ACQUIRE_FRAME, so nothing writes it while borrowed.
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast::<u8>().add(off), len) })
+    }
+}
+
+impl Drop for RingMap {
+    fn drop(&mut self) {
+        // SAFETY: ptr/len are exactly what mmap returned.
+        let _ = unsafe { mman::munmap(self.ptr, self.len) };
     }
 }

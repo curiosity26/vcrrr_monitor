@@ -9,9 +9,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
-use crate::device::Device;
+use crate::device::{Device, RingMap};
 use crate::encoder::{segment_path, EncodeOptions, Encoder, SharedPaths};
-use crate::uapi::{FrameHeader, FRAME_DISCONT, FRAME_HEADER_SIZE};
+use crate::uapi::FRAME_DISCONT;
 
 /// A gap longer than this (10 s at 30 fps) is not padded with repeats: the
 /// timeline restarts instead.
@@ -106,10 +106,11 @@ pub struct Recording {
 }
 
 impl Recording {
-    /// Starts the reader thread on `reader`. Open `reader` before the START
-    /// ioctl (so it starts at the recording's first frame) but call this
-    /// only after START succeeded: before START, read() reports EOF and the
-    /// thread would end at once.
+    /// Maps the ring and starts the reader thread on `reader`. Open
+    /// `reader` before the START ioctl (so it starts at the recording's
+    /// first frame) but call this only after START succeeded: START
+    /// allocates the ring, and before it ACQUIRE_FRAME reports end of
+    /// stream.
     ///
     /// With `wait_for_content_until`, leading all-black frames are dropped
     /// until the first frame with content or that deadline, whichever comes
@@ -118,17 +119,17 @@ impl Recording {
         reader: Device,
         opts: EncodeOptions,
         fps: u32,
-        max_frame: u32,
         base_path: PathBuf,
         wait_for_content_until: Option<Instant>,
     ) -> Result<Self> {
+        let ring = reader.map_ring()?;
         let stats = Arc::new(Stats::default());
         stats.waiting_for_content.store(wait_for_content_until.is_some(), Ordering::Relaxed);
         let files: SharedPaths = Default::default();
         let (st, fl, bp) = (stats.clone(), files.clone(), base_path.clone());
         let thread = std::thread::Builder::new()
             .name("vcrrr-recorder".into())
-            .spawn(move || run(reader, opts, fps, max_frame as usize, &bp, &st, &fl, wait_for_content_until))
+            .spawn(move || run(reader, ring, opts, fps, &bp, &st, &fl, wait_for_content_until))
             .context("starting recorder thread")?;
         Ok(Self { thread: Some(thread), stats, files, base_path })
     }
@@ -157,29 +158,33 @@ impl Recording {
     }
 }
 
+/// Frames come straight out of the kernel's ring through the mapping
+/// (ACQUIRE_FRAME pins the slot; the next ACQUIRE_FRAME releases it), so
+/// each frame is copied once, into ffmpeg's pipe. A gap is filled by
+/// repeating the frame that follows it: the one before is no longer pinned
+/// and may already be overwritten. At 1/30 s per frame the difference is
+/// not visible, and the duration stays right.
 #[allow(clippy::too_many_arguments)]
 fn run(
     dev: Device,
+    ring: RingMap,
     opts: EncodeOptions,
     fps: u32,
-    max_frame: usize,
     base: &Path,
     stats: &Stats,
     files: &SharedPaths,
     mut wait_until: Option<Instant>,
 ) -> Result<()> {
-    let mut cur = vec![0u8; FRAME_HEADER_SIZE + max_frame];
-    let mut prev = vec![0u8; FRAME_HEADER_SIZE + max_frame];
-    let mut prev_hdr: Option<FrameHeader> = None;
     let mut enc: Option<Encoder> = None;
     let mut timeline = Timeline::new(fps);
 
     let result = (|| -> Result<()> {
-        while let Some(hdr) = dev.read_frame(&mut cur)? {
-            let px = FRAME_HEADER_SIZE..FRAME_HEADER_SIZE + hdr.pixel_bytes();
+        while let Some(r) = dev.acquire_frame()? {
+            let hdr = r.hdr;
+            let px = ring.pixels(&r)?;
 
             if let Some(deadline) = wait_until {
-                if Instant::now() < deadline && is_black(&cur[px.clone()], hdr.width, hdr.height, hdr.stride) {
+                if Instant::now() < deadline && is_black(px, hdr.width, hdr.height, hdr.stride) {
                     stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -201,27 +206,19 @@ fn run(
                 let path = segment_path(base, index);
                 enc = Some(Encoder::spawn(&opts, hdr.width, hdr.height, fps, path.clone())?);
                 files.lock().unwrap().push(path);
-                prev_hdr = None;
                 timeline = Timeline::new(fps);
             }
             let e = enc.as_mut().expect("encoder exists");
 
             let n = timeline.place(hdr.timestamp_ns, hdr.flags);
-            if let Some(p) = prev_hdr {
-                if n > 0 {
-                    log::debug!("{n} tick(s) missed before frame {}, repeating frame {}", hdr.seq, p.seq);
-                }
-                for _ in 0..n {
-                    e.write_frame(&prev[FRAME_HEADER_SIZE..FRAME_HEADER_SIZE + p.pixel_bytes()])?;
-                }
-                stats.frames_written.fetch_add(n, Ordering::Relaxed);
-                stats.frames_repeated.fetch_add(n, Ordering::Relaxed);
+            if n > 0 {
+                log::debug!("{n} tick(s) missed before frame {}: repeating it", hdr.seq);
             }
-            e.write_frame(&cur[px])?;
-            stats.frames_written.fetch_add(1, Ordering::Relaxed);
-
-            prev_hdr = Some(hdr);
-            std::mem::swap(&mut cur, &mut prev);
+            for _ in 0..=n {
+                e.write_frame(px)?;
+            }
+            stats.frames_written.fetch_add(n + 1, Ordering::Relaxed);
+            stats.frames_repeated.fetch_add(n, Ordering::Relaxed);
         }
         Ok(())
     })();
