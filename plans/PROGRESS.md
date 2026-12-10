@@ -381,3 +381,22 @@ Also: `prlctl exec` round-trips are expensive. Batch queries into single shell i
   gives a silent track of the right length; a 2 s pause leaves 4 s of both;
   lossless has FLAC. Audio and video lengths agree within ~0.1 s.
 
+---
+
+## 2026-12-10 — Sound through Sound Scraper's capture crate
+
+- Replaced the PipeWire command-line backend with Sound Scraper's capture
+  crate (`sound_scraper_capture`, same author), relicensed MIT OR
+  Apache-2.0 for this (sound-scraper PR #92) and used as a git dependency
+  pinned to that commit. It uses the PulseAudio client API (PipeWire serves
+  it too): per-app capture monitors the app's own sink inputs, follows new
+  ones through events, groups child processes running the same program,
+  and delivers silence while nothing plays.
+- vcrrr::audio is now an adapter: names -> apps (sound-server app names,
+  then running binaries via /proc), one session per app, mixed; the output's
+  rate/channel count is learned from the first chunk and handed to ffmpeg
+  as f32le. Behaviour change: an app must be playing when recording starts.
+- Verified in the GNOME session with paplay "apps": system has both tones;
+  one app only its tone (other at -54 dB); two apps mixed; a missing app is
+  a clear error; pause, lossless and none as before; no pw-* processes.
+

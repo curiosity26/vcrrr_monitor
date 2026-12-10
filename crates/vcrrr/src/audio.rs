@@ -1,38 +1,28 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Audio capture from PipeWire, for muxing into a recording.
+//! Audio capture, for muxing into a recording.
 //!
 //! - [`AudioSource::System`]: everything the default output plays (its
-//!   monitor), following changes of the default output.
-//! - [`AudioSource::Apps`]: only the playback streams of the named
-//!   applications. A capture stream that PipeWire does not connect by
-//!   itself is linked, port by port, to every matching application stream;
-//!   a linker thread re-checks the graph every 250 ms, so streams an app
-//!   opens later (a new tab, the next track) are picked up too. Everything
-//!   else (notification sounds, other apps) never reaches the recording,
-//!   and the apps still play to the speakers as usual.
+//!   monitor).
+//! - [`AudioSource::Apps`]: only the named applications. Each name is
+//!   matched against the running processes (binary name, or the app name
+//!   the sound server reports) and every matching application is captured
+//!   with its child processes running the same program, through its own
+//!   playback streams only: notification sounds and other apps never reach
+//!   the recording, and the apps still play to the speakers as usual.
+//!   Several apps are mixed. An app must have a playback stream open when
+//!   the capture starts (start playback first); streams it opens later are
+//!   picked up.
 //!
-//! Uses the PipeWire command-line tools (`pw-record`, `pw-dump`, `pw-link`,
-//! package `pipewire-bin`), so the crate needs no PipeWire library at build
-//! time. Audio is raw 48 kHz stereo s16le.
+//! The capture itself is Sound Scraper's `sound_scraper_capture` crate
+//! (PulseAudio client API, which PipeWire also serves through
+//! pipewire-pulse): event-driven, streams an app opens later are picked up
+//! at once, and silence is delivered while nothing plays. Building needs
+//! `libpulse-dev` (feature `audio`, on by default).
 
-use std::collections::HashSet;
-use std::io::Read;
-use std::os::fd::AsFd;
-use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
-use std::thread::JoinHandle;
+use std::collections::VecDeque;
 use std::time::Duration;
 
-use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
-use serde_json::Value;
-
-use crate::error::{Error, Result};
-
-pub const RATE: u32 = 48_000;
-pub const CHANNELS: u32 = 2;
-/// Bytes per second of the raw stream (s16le stereo).
-pub const BYTES_PER_SEC: usize = (RATE * CHANNELS * 2) as usize;
+use crate::error::Result;
 
 /// What to record.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -42,325 +32,387 @@ pub enum AudioSource {
     /// Everything the default output plays.
     #[default]
     System,
-    /// Only these applications. A name matches a stream whose
-    /// `application.name` or `application.process.binary` equals it,
-    /// ignoring case (e.g. "firefox", "Firefox", "spotify").
+    /// Only these applications: each name matches a running app by its
+    /// binary (e.g. "firefox") or the name it reports to the sound server
+    /// (e.g. "Firefox"), ignoring case.
     Apps(Vec<String>),
 }
 
-/// An application stream currently playing, as listed by [`list_streams`].
+/// An application with sound, as listed by [`list_streams`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioStream {
-    pub node_id: u32,
     pub application: String,
     pub binary: String,
     pub pid: u32,
-    /// What it plays, if it says (`media.name`).
-    pub media: String,
+    /// Producing sound right now (an app can hold a paused stream).
+    pub playing: bool,
 }
 
-fn props(o: &Value) -> Option<&serde_json::Map<String, Value>> {
-    o.get("info")?.get("props")?.as_object()
+/// Format of the captured samples: interleaved f32 at the output's rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioFormat {
+    pub rate: u32,
+    pub channels: u16,
 }
 
-fn prop_str<'a>(p: &'a serde_json::Map<String, Value>, k: &str) -> &'a str {
-    p.get(k).and_then(Value::as_str).unwrap_or("")
-}
+impl AudioFormat {
+    /// Bytes per second of interleaved f32.
+    pub fn bytes_per_sec(&self) -> usize {
+        self.rate as usize * self.channels as usize * 4
+    }
 
-fn prop_u32(p: &serde_json::Map<String, Value>, k: &str) -> u32 {
-    match p.get(k) {
-        Some(Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
-        Some(Value::String(s)) => s.parse().unwrap_or(0),
-        _ => 0,
+    /// Bytes per frame (one sample for every channel).
+    pub fn frame_bytes(&self) -> usize {
+        self.channels as usize * 4
     }
 }
 
-fn direction(o: &Value) -> &str {
-    o.get("info").and_then(|i| i.get("direction")).and_then(Value::as_str).unwrap_or("")
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
-fn is_type(o: &Value, t: &str) -> bool {
-    o.get("type").and_then(Value::as_str) == Some(t)
+/// Does `name` select an app called `app_name` whose binary is `binary`?
+pub fn name_matches(name: &str, app_name: &str, binary: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && (name.eq_ignore_ascii_case(app_name) || name.eq_ignore_ascii_case(basename(binary)))
 }
 
-fn obj_id(o: &Value) -> u32 {
-    o.get("id").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0)
-}
-
-/// Playback streams in a `pw-dump` graph.
-pub fn streams_in(graph: &[Value]) -> Vec<AudioStream> {
-    graph
-        .iter()
-        .filter(|o| is_type(o, "PipeWire:Interface:Node"))
-        .filter_map(|o| {
-            let p = props(o)?;
-            (prop_str(p, "media.class") == "Stream/Output/Audio").then(|| AudioStream {
-                node_id: obj_id(o),
-                application: prop_str(p, "application.name").to_string(),
-                binary: prop_str(p, "application.process.binary").to_string(),
-                pid: prop_u32(p, "application.process.id"),
-                media: prop_str(p, "media.name").to_string(),
-            })
-        })
-        .collect()
-}
-
-/// Does this stream belong to one of `apps`?
-pub fn matches(stream: &AudioStream, apps: &[String]) -> bool {
-    apps.iter().any(|a| {
-        let a = a.trim();
-        !a.is_empty() && (stream.application.eq_ignore_ascii_case(a) || stream.binary.eq_ignore_ascii_case(a))
-    })
-}
-
-/// Which of our two input channels an output channel goes to: stereo maps
-/// straight, mono and centre to both, surround to its side.
-fn targets(channel: &str) -> &'static [&'static str] {
-    match channel {
-        "FL" | "RL" | "SL" | "FLC" => &["FL"],
-        "FR" | "RR" | "SR" | "FRC" => &["FR"],
-        "MONO" | "FC" | "RC" => &["FL", "FR"],
-        _ => &[],
+/// Mixes per-app queues of interleaved samples: emits as many samples as
+/// every live queue has (each capture delivers silence while its app is
+/// quiet, so they advance together). A queue more than `max_lag` samples
+/// behind the fullest one counts as silent rather than stalling the mix.
+pub fn mix(queues: &mut [VecDeque<f32>], max_lag: usize) -> Vec<f32> {
+    let Some(longest) = queues.iter().map(VecDeque::len).max() else { return Vec::new() };
+    let live: Vec<bool> = queues.iter().map(|q| q.len() + max_lag >= longest).collect();
+    let n = queues.iter().zip(&live).filter(|(_, l)| **l).map(|(q, _)| q.len()).min().unwrap_or(0);
+    let mut out = vec![0.0f32; n];
+    for (q, l) in queues.iter_mut().zip(live) {
+        let take = if l { n } else { q.len().min(n) };
+        for (o, s) in out.iter_mut().zip(q.drain(..take)) {
+            *o += s;
+        }
     }
-}
-
-/// (output port, input port) pairs linking every output port of the
-/// streams matching `apps` to the input ports of the node named `capture`.
-pub fn links_for(graph: &[Value], apps: &[String], capture: &str) -> Vec<(u32, u32)> {
-    let sources: HashSet<u32> =
-        streams_in(graph).into_iter().filter(|s| matches(s, apps)).map(|s| s.node_id).collect();
-    let capture_nodes: HashSet<u32> = graph
-        .iter()
-        .filter(|o| is_type(o, "PipeWire:Interface:Node"))
-        .filter(|o| props(o).is_some_and(|p| prop_str(p, "node.name") == capture))
-        .map(obj_id)
-        .collect();
-    let ports: Vec<(&Value, &serde_json::Map<String, Value>)> = graph
-        .iter()
-        .filter(|o| is_type(o, "PipeWire:Interface:Port"))
-        .filter_map(|o| props(o).map(|p| (o, p)))
-        .collect();
-    let inputs: Vec<(String, u32)> = ports
-        .iter()
-        .filter(|(o, p)| direction(o) == "input" && capture_nodes.contains(&prop_u32(p, "node.id")))
-        .map(|(o, p)| (prop_str(p, "audio.channel").to_string(), obj_id(o)))
-        .collect();
-    let mut out = Vec::new();
-    for (o, p) in &ports {
-        if direction(o) != "output" || !sources.contains(&prop_u32(p, "node.id")) {
-            continue;
-        }
-        for want in targets(prop_str(p, "audio.channel")) {
-            for (ch, input) in &inputs {
-                if ch == want {
-                    out.push((obj_id(o), *input));
-                }
-            }
-        }
+    for o in &mut out {
+        *o = o.clamp(-1.0, 1.0);
     }
     out
 }
 
-/// The current PipeWire graph (`pw-dump`).
-pub fn graph() -> Result<Vec<Value>> {
-    let out = Command::new("pw-dump")
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| Error::Audio(format!("running pw-dump (is pipewire-bin installed?): {e}")))?;
-    if !out.status.success() {
-        return Err(Error::Audio(format!("pw-dump failed ({})", out.status)));
+#[cfg(all(feature = "audio", target_os = "linux"))]
+mod backend {
+    use std::collections::VecDeque;
+    use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
+    use std::time::{Duration, Instant};
+
+    use sound_scraper_capture::{default_backend, AppTarget, AudioChunk, CaptureBackend, CaptureSource, Session};
+
+    use super::{mix, name_matches, AudioFormat, AudioSource, AudioStream};
+    use crate::error::{Error, Result};
+
+    /// Chunks buffered per capture before the backend starts dropping
+    /// (~20 ms each).
+    const QUEUE: usize = 256;
+
+    pub struct Capture {
+        backend: Box<dyn CaptureBackend>,
+        sessions: Vec<Session>,
+        rx: Vec<Receiver<AudioChunk>>,
+        queues: Vec<VecDeque<f32>>,
+        format: AudioFormat,
+        warned: bool,
     }
-    serde_json::from_slice(&out.stdout).map_err(|e| Error::Audio(format!("parsing pw-dump: {e}")))
-}
 
-/// Application playback streams right now (to pick names for
-/// [`AudioSource::Apps`]).
-pub fn list_streams() -> Result<Vec<AudioStream>> {
-    Ok(streams_in(&graph()?))
-}
-
-static CAPTURE_SEQ: AtomicU32 = AtomicU32::new(0);
-
-/// A running capture: raw PCM from [`read`](Self::read) until dropped.
-pub struct AudioCapture {
-    child: Child,
-    stdout: Option<ChildStdout>,
-    stop: Arc<AtomicBool>,
-    linker: Option<JoinHandle<()>>,
-}
-
-impl AudioCapture {
-    /// Starts capturing `source` (not [`AudioSource::None`]).
-    pub fn start(source: &AudioSource) -> Result<Self> {
-        let name = format!("vcrrr-capture-{}-{}", std::process::id(), CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed));
-        let node_props = match source {
-            AudioSource::None => return Err(Error::Audio("no audio source".into())),
-            // The default sink's monitor, following default-sink changes.
-            AudioSource::System => format!("{{ node.name = \"{name}\", stream.capture.sink = true }}"),
-            // Linked by hand to the apps' streams only.
-            AudioSource::Apps(_) => format!("{{ node.name = \"{name}\", node.autoconnect = false }}"),
-        };
-        let mut child = Command::new("pw-record")
-            .args(["--raw", "--format", "s16", "--rate", &RATE.to_string(), "--channels", &CHANNELS.to_string()])
-            .args(["-P", &node_props, "-"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| Error::Audio(format!("starting pw-record (is pipewire-bin installed?): {e}")))?;
-        let stdout = child.stdout.take();
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let linker = match source {
-            AudioSource::Apps(apps) => {
-                let (apps, stop2, name2) = (apps.clone(), stop.clone(), name.clone());
-                Some(
-                    std::thread::Builder::new()
-                        .name("vcrrr-audio-linker".into())
-                        .spawn(move || link_loop(&apps, &name2, &stop2))?,
-                )
+    /// The processes to capture for `names`: the sound server's apps first
+    /// (they carry the reported app names), then any running process whose
+    /// binary matches, top-level ones only (a capture includes children).
+    fn targets(backend: &dyn CaptureBackend, names: &[String]) -> Result<Vec<AppTarget>> {
+        let mut out: Vec<AppTarget> = Vec::new();
+        let procs = processes();
+        for name in names {
+            let before = out.len();
+            for app in backend.list_audio_apps() {
+                let binary = app.bundle_id.clone().unwrap_or_default();
+                if name_matches(name, &app.name, &binary) && !out.iter().any(|t| t.pid == app.pid) {
+                    out.push(app);
+                }
             }
-            _ => None,
-        };
-        log::info!("audio capture {name}: {source:?}");
-        Ok(Self { child, stdout, stop, linker })
-    }
-
-    /// Reads raw PCM; `Ok(0)` when the capture ended.
-    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        match &mut self.stdout {
-            Some(s) => Ok(s.read(buf)?),
-            None => Ok(0),
+            for p in &procs {
+                if !name_matches(name, &p.comm, &p.exe) || out.iter().any(|t| t.pid == p.pid) {
+                    continue;
+                }
+                // Skip children of a match: the capture follows them.
+                if procs.iter().any(|q| q.pid == p.ppid && name_matches(name, &q.comm, &q.exe)) {
+                    continue;
+                }
+                out.push(AppTarget {
+                    pid: p.pid,
+                    bundle_id: Some(p.exe.clone()),
+                    name: p.comm.clone(),
+                    icon: None,
+                    is_playing: false,
+                });
+            }
+            if out.len() == before {
+                return Err(Error::Audio(format!(
+                    "no running application matches \"{name}\" (see `vcrrr-daemon audio-apps`)"
+                )));
+            }
         }
+        Ok(out)
     }
 
-    /// Like [`read`](Self::read), but gives up after `timeout` with
-    /// `Ok(None)`: PipeWire delivers nothing while nothing plays.
-    pub fn read_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> Result<Option<usize>> {
-        let Some(s) = &mut self.stdout else { return Ok(Some(0)) };
-        let ms = u16::try_from(timeout.as_millis()).unwrap_or(u16::MAX);
-        let mut fds = [PollFd::new(s.as_fd(), PollFlags::POLLIN)];
-        match poll(&mut fds, PollTimeout::from(ms)) {
-            Ok(0) => Ok(None),
-            Ok(_) => Ok(Some(s.read(buf)?)),
-            Err(nix::errno::Errno::EINTR) => Ok(None),
-            Err(e) => Err(Error::Audio(format!("poll: {e}"))),
-        }
+    struct Proc {
+        pid: u32,
+        ppid: u32,
+        comm: String,
+        exe: String,
     }
-}
 
-/// Keeps every matching application stream linked to our capture node.
-fn link_loop(apps: &[String], capture: &str, stop: &AtomicBool) {
-    let mut linked: HashSet<(u32, u32)> = HashSet::new();
-    while !stop.load(Ordering::Relaxed) {
-        match graph() {
-            Ok(g) => {
-                let want: HashSet<(u32, u32)> = links_for(&g, apps, capture).into_iter().collect();
-                for &(o, i) in want.difference(&linked) {
-                    let ok = Command::new("pw-link")
-                        .args([o.to_string(), i.to_string()])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success());
-                    // A failure is usually "already linked" or a port that
-                    // just went away; the next round sorts it out.
-                    if ok {
-                        log::debug!("linked port {o} -> {i}");
+    /// Every process we can see.
+    fn processes() -> Vec<Proc> {
+        let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+        dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+            .filter_map(|pid| {
+                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?.trim().to_string();
+                let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                // "pid (comm) state ppid ...": comm may contain spaces and ')'.
+                let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?;
+                Some(Proc { pid, ppid, comm, exe })
+            })
+            .collect()
+    }
+
+    impl Capture {
+        pub fn start(source: &AudioSource) -> Result<Self> {
+            let mut backend = default_backend();
+            let sources: Vec<CaptureSource> = match source {
+                AudioSource::None => return Err(Error::Audio("no audio source".into())),
+                AudioSource::System => vec![CaptureSource::System { device: None }],
+                AudioSource::Apps(names) => targets(backend.as_ref(), names)?
+                    .into_iter()
+                    .map(|app| CaptureSource::App { app })
+                    .collect(),
+            };
+            // An app is only capturable while it has a playback stream
+            // (later ones are picked up). If a name matches several apps,
+            // the ones not playing are skipped; none at all is an error.
+            let mut sessions = Vec::new();
+            let mut rx = Vec::new();
+            let mut first_err = None;
+            for s in sources {
+                let what = match &s {
+                    CaptureSource::App { app } => format!("{} (pid {})", app.name, app.pid),
+                    CaptureSource::System { .. } => "system audio".to_string(),
+                };
+                let (tx, r) = sync_channel(QUEUE);
+                match backend.start(s, tx) {
+                    Ok(session) => {
+                        log::info!("audio capture: {what}");
+                        sessions.push(session);
+                        rx.push(r);
+                    }
+                    Err(e) => {
+                        log::info!("audio capture: skipping {what}: {e}");
+                        first_err.get_or_insert(e);
                     }
                 }
-                // Ports that vanished take their links with them.
-                linked = want;
             }
-            Err(e) => log::warn!("audio linker: {e}"),
+            if sessions.is_empty() {
+                let e = first_err.map(|e| e.to_string()).unwrap_or_else(|| "nothing to capture".into());
+                return Err(Error::Audio(e));
+            }
+            let queues = vec![VecDeque::new(); rx.len()];
+            let format = AudioFormat { rate: 48_000, channels: 2 };
+            let mut c = Self { backend, sessions, rx, queues, format, warned: false };
+            c.learn_format()?;
+            Ok(c)
         }
-        std::thread::sleep(Duration::from_millis(250));
+
+        /// The first chunk says the output's rate and channel count; the
+        /// backend delivers silence within ~100 ms when nothing plays.
+        fn learn_format(&mut self) -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            for i in 0..self.rx.len() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let chunk = self.rx[i]
+                    .recv_timeout(left)
+                    .map_err(|_| Error::Audio("no audio arrived from the sound server".into()))?;
+                if i == 0 {
+                    self.format = AudioFormat { rate: chunk.sample_rate, channels: chunk.channels.max(1) };
+                }
+                self.queue(i, chunk);
+            }
+            Ok(())
+        }
+
+        fn queue(&mut self, i: usize, chunk: AudioChunk) {
+            if chunk.sample_rate != self.format.rate || chunk.channels != self.format.channels {
+                if !self.warned {
+                    log::warn!(
+                        "audio format changed to {} Hz x{} (recording at {} Hz x{}): dropping it",
+                        chunk.sample_rate,
+                        chunk.channels,
+                        self.format.rate,
+                        self.format.channels
+                    );
+                    self.warned = true;
+                }
+                return;
+            }
+            self.queues[i].extend(chunk.samples);
+        }
+
+        pub fn format(&self) -> AudioFormat {
+            self.format
+        }
+
+        pub fn read_timeout(&mut self, timeout: Duration) -> Option<Vec<f32>> {
+            let mut alive = false;
+            for i in 0..self.rx.len() {
+                let wait = if i == 0 { timeout } else { Duration::ZERO };
+                match self.rx[i].recv_timeout(wait) {
+                    Ok(c) => {
+                        alive = true;
+                        self.queue(i, c);
+                        while let Ok(c) = self.rx[i].try_recv() {
+                            self.queue(i, c);
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => alive = true,
+                    Err(RecvTimeoutError::Disconnected) => {}
+                }
+            }
+            if !alive {
+                return None;
+            }
+            // 100 ms of lag before a queue counts as silent.
+            let lag = self.format.rate as usize / 10 * self.format.channels as usize;
+            Some(mix(&mut self.queues, lag))
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            for s in self.sessions.drain(..) {
+                self.backend.stop(s);
+            }
+        }
+    }
+
+    pub fn list_streams() -> Result<Vec<AudioStream>> {
+        Ok(default_backend()
+            .list_audio_apps()
+            .into_iter()
+            .map(|a| AudioStream {
+                binary: a.bundle_id.as_deref().map(|b| super::basename(b).to_string()).unwrap_or_default(),
+                application: a.name,
+                pid: a.pid,
+                playing: a.is_playing,
+            })
+            .collect())
     }
 }
 
-impl Drop for AudioCapture {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.stdout = None;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(t) = self.linker.take() {
-            let _ = t.join();
+#[cfg(not(all(feature = "audio", target_os = "linux")))]
+mod backend {
+    use std::time::Duration;
+
+    use super::{AudioFormat, AudioSource, AudioStream};
+    use crate::error::{Error, Result};
+
+    fn unavailable() -> Error {
+        Error::Audio("vcrrr was built without the `audio` feature".into())
+    }
+
+    pub struct Capture;
+
+    impl Capture {
+        pub fn start(_: &AudioSource) -> Result<Self> {
+            Err(unavailable())
         }
+        pub fn format(&self) -> AudioFormat {
+            AudioFormat { rate: 48_000, channels: 2 }
+        }
+        pub fn read_timeout(&mut self, _: Duration) -> Option<Vec<f32>> {
+            None
+        }
+    }
+
+    pub fn list_streams() -> Result<Vec<AudioStream>> {
+        Err(unavailable())
+    }
+}
+
+/// Applications with sound right now (names for [`AudioSource::Apps`]),
+/// the ones playing first.
+pub fn list_streams() -> Result<Vec<AudioStream>> {
+    backend::list_streams()
+}
+
+/// A running capture: mixed interleaved f32 samples in
+/// [`format`](Self::format).
+pub struct AudioCapture(backend::Capture);
+
+impl AudioCapture {
+    /// Starts capturing `source` (not [`AudioSource::None`]). Returns once
+    /// the first audio arrived, so the format is known.
+    pub fn start(source: &AudioSource) -> Result<Self> {
+        backend::Capture::start(source).map(Self)
+    }
+
+    pub fn format(&self) -> AudioFormat {
+        self.0.format()
+    }
+
+    /// Samples that arrived within `timeout` (possibly none); `None` once
+    /// the capture has ended.
+    pub fn read_timeout(&mut self, timeout: Duration) -> Option<Vec<f32>> {
+        self.0.read_timeout(timeout)
+    }
+}
+
+impl std::fmt::Debug for AudioCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioCapture").field("format", &self.format()).finish()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    fn node(id: u32, props: Value) -> Value {
-        json!({ "id": id, "type": "PipeWire:Interface:Node", "info": { "props": props } })
-    }
-
-    fn port(id: u32, node: u32, dir: &str, ch: &str) -> Value {
-        json!({ "id": id, "type": "PipeWire:Interface:Port",
-                "info": { "direction": dir, "props": { "node.id": node, "audio.channel": ch } } })
-    }
-
-    fn graph() -> Vec<Value> {
-        vec![
-            node(10, json!({ "media.class": "Stream/Output/Audio", "application.name": "Firefox",
-                             "application.process.binary": "firefox", "application.process.id": "4242",
-                             "media.name": "Video" })),
-            node(11, json!({ "media.class": "Stream/Output/Audio", "application.name": "GNOME Shell",
-                             "application.process.binary": "gnome-shell" })),
-            node(12, json!({ "media.class": "Stream/Output/Audio", "application.name": "mpv",
-                             "application.process.binary": "mpv" })),
-            node(20, json!({ "media.class": "Stream/Input/Audio", "node.name": "vcrrr-capture-1-0" })),
-            port(100, 10, "output", "FL"),
-            port(101, 10, "output", "FR"),
-            port(110, 11, "output", "FL"),
-            port(111, 11, "output", "FR"),
-            port(120, 12, "output", "MONO"),
-            port(200, 20, "input", "FL"),
-            port(201, 20, "input", "FR"),
-        ]
+    #[test]
+    fn names_match_app_name_or_binary() {
+        assert!(name_matches("firefox", "Firefox", "/usr/lib/firefox/firefox"));
+        assert!(name_matches("Firefox", "", "/usr/lib/firefox/firefox"));
+        assert!(name_matches("spotify", "Spotify", ""));
+        assert!(!name_matches("fire", "Firefox", "/usr/lib/firefox/firefox"));
+        assert!(!name_matches("  ", "", ""));
     }
 
     #[test]
-    fn lists_streams() {
-        let s = streams_in(&graph());
-        assert_eq!(s.len(), 3);
-        assert_eq!(s[0].application, "Firefox");
-        assert_eq!((s[0].binary.as_str(), s[0].pid, s[0].media.as_str()), ("firefox", 4242, "Video"));
+    fn mix_sums_and_clamps() {
+        let mut q = vec![VecDeque::from(vec![0.25, 0.5, 0.9]), VecDeque::from(vec![0.25, 0.75])];
+        assert_eq!(mix(&mut q, 10), vec![0.5, 1.0]);
+        assert_eq!(q[0].len(), 1);
+        assert!(q[1].is_empty());
     }
 
     #[test]
-    fn matching_is_by_name_or_binary_ignoring_case() {
-        let s = streams_in(&graph());
-        assert!(matches(&s[0], &["firefox".into()]));
-        assert!(matches(&s[0], &["FIREFOX".into()]));
-        assert!(!matches(&s[1], &["firefox".into()]));
-        assert!(!matches(&s[0], &["".into()]));
+    fn a_stalled_queue_does_not_stall_the_mix() {
+        let mut q = vec![VecDeque::from(vec![0.1; 100]), VecDeque::new()];
+        let out = mix(&mut q, 10);
+        assert_eq!(out.len(), 100);
+        assert!(q[0].is_empty());
     }
 
     #[test]
-    fn links_only_the_chosen_apps() {
-        let mut l = links_for(&graph(), &["firefox".into()], "vcrrr-capture-1-0");
-        l.sort();
-        assert_eq!(l, vec![(100, 200), (101, 201)]);
-        // The notification sounds (GNOME Shell) are never linked.
-        assert!(links_for(&graph(), &["firefox".into()], "vcrrr-capture-1-0")
-            .iter()
-            .all(|(o, _)| *o != 110 && *o != 111));
-    }
-
-    #[test]
-    fn mono_goes_to_both_channels() {
-        let mut l = links_for(&graph(), &["mpv".into()], "vcrrr-capture-1-0");
-        l.sort();
-        assert_eq!(l, vec![(120, 200), (120, 201)]);
-    }
-
-    #[test]
-    fn no_capture_node_no_links() {
-        assert!(links_for(&graph(), &["firefox".into()], "other").is_empty());
+    fn format_sizes() {
+        let f = AudioFormat { rate: 48_000, channels: 2 };
+        assert_eq!(f.bytes_per_sec(), 384_000);
+        assert_eq!(f.frame_bytes(), 8);
     }
 }

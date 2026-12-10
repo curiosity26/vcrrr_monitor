@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 
 use nix::fcntl::OFlag;
 
+use crate::audio::AudioFormat;
 use crate::error::{Error, Result};
 
 /// Size asked for the pipes into ffmpeg (the unprivileged maximum by
@@ -52,9 +53,16 @@ impl EncodeOptions {
 }
 
 /// ffmpeg arguments for one segment of `width`x`height` frames at `fps`.
-/// With `audio`, raw 48 kHz stereo s16le comes on file descriptor 3 and is
-/// muxed in (AAC, or FLAC when lossless).
-pub fn ffmpeg_args(opts: &EncodeOptions, width: u32, height: u32, fps: u32, audio: bool, out: &Path) -> Vec<String> {
+/// With `audio`, raw interleaved f32 in that format comes on file
+/// descriptor 3 and is muxed in (AAC, or FLAC when lossless).
+pub fn ffmpeg_args(
+    opts: &EncodeOptions,
+    width: u32,
+    height: u32,
+    fps: u32,
+    audio: Option<AudioFormat>,
+    out: &Path,
+) -> Vec<String> {
     let mut a: Vec<String> = [
         "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
         "-f", "rawvideo", "-pix_fmt", "bgr0",
@@ -70,18 +78,13 @@ pub fn ffmpeg_args(opts: &EncodeOptions, width: u32, height: u32, fps: u32, audi
         "-i".into(),
         "pipe:0".into(),
     ]);
-    if audio {
-        a.extend(
-            [
-                // The format is given, so no probing: ffmpeg would otherwise
-                // read ~5 s of (real-time) audio before touching the video,
-                // and the stalled video pipe makes the kernel drop frames.
-                "-thread_queue_size", "1024", "-probesize", "32", "-analyzeduration", "0",
-                "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:3",
-                "-map", "0:v", "-map", "1:a",
-            ]
-            .map(String::from),
-        );
+    if let Some(af) = audio {
+        // The format is given, so no probing: ffmpeg would otherwise read
+        // ~5 s of (real-time) audio before touching the video, and the
+        // stalled video pipe makes the kernel drop frames.
+        a.extend(["-thread_queue_size", "1024", "-probesize", "32", "-analyzeduration", "0", "-f", "f32le"].map(String::from));
+        a.extend(["-ar".into(), af.rate.to_string(), "-ac".into(), af.channels.to_string()]);
+        a.extend(["-i", "pipe:3", "-map", "0:v", "-map", "1:a"].map(String::from));
         if opts.lossless {
             a.extend(["-c:a", "flac"].map(String::from));
         } else {
@@ -136,7 +139,14 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    pub fn spawn(opts: &EncodeOptions, width: u32, height: u32, fps: u32, audio: bool, path: PathBuf) -> Result<Self> {
+    pub fn spawn(
+        opts: &EncodeOptions,
+        width: u32,
+        height: u32,
+        fps: u32,
+        audio: Option<AudioFormat>,
+        path: PathBuf,
+    ) -> Result<Self> {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(ffmpeg_args(opts, width, height, fps, audio, &path))
             .stdin(Stdio::piped())
@@ -144,7 +154,7 @@ impl Encoder {
             .stderr(Stdio::piped());
         let mut audio_w = None;
         let mut audio_r = None;
-        if audio {
+        if audio.is_some() {
             // Both ends close-on-exec; the child gets the read end as fd 3.
             let (r, w) = nix::unistd::pipe2(OFlag::O_CLOEXEC).map_err(|e| Error::Encoder(format!("pipe: {e}")))?;
             let rfd = r.as_raw_fd();
@@ -196,7 +206,7 @@ impl Encoder {
         Ok(Self { child, stdin, audio: audio_w, stderr: Some(stderr), path, width, height })
     }
 
-    /// A handle to write raw audio (48 kHz stereo s16le) into this
+    /// A handle to write raw audio (interleaved f32le) into this
     /// segment, if it was spawned with audio. Drop it before
     /// [`finish`](Self::finish).
     pub fn audio_writer(&self) -> Option<File> {
@@ -268,7 +278,7 @@ mod tests {
 
     #[test]
     fn lossy_args_tag_bt709_and_fragment() {
-        let a = ffmpeg_args(&EncodeOptions::default(), 3840, 2160, 30, false, Path::new("/o.mp4"));
+        let a = ffmpeg_args(&EncodeOptions::default(), 3840, 2160, 30, None, Path::new("/o.mp4"));
         let s = a.join(" ");
         assert!(s.contains("-pix_fmt bgr0 -video_size 3840x2160 -framerate 30 -i pipe:0"));
         assert!(s.contains("out_color_matrix=bt709"));
@@ -282,19 +292,20 @@ mod tests {
 
     #[test]
     fn audio_args() {
-        let lossy = ffmpeg_args(&EncodeOptions::default(), 1920, 1080, 30, true, Path::new("/o.mp4")).join(" ");
-        assert!(lossy.contains("-probesize 32 -analyzeduration 0 -f s16le -ar 48000 -ac 2 -i pipe:3 -map 0:v -map 1:a"));
+        let af = Some(AudioFormat { rate: 44_100, channels: 2 });
+        let lossy = ffmpeg_args(&EncodeOptions::default(), 1920, 1080, 30, af, Path::new("/o.mp4")).join(" ");
+        assert!(lossy.contains("-probesize 32 -analyzeduration 0 -f f32le -ar 44100 -ac 2 -i pipe:3 -map 0:v -map 1:a"));
         assert!(lossy.contains("-c:a aac -b:a 192k"));
         let lossless = EncodeOptions { lossless: true, crf: 18 };
-        let l = ffmpeg_args(&lossless, 1920, 1080, 30, true, Path::new("/o.mkv")).join(" ");
+        let l = ffmpeg_args(&lossless, 1920, 1080, 30, af, Path::new("/o.mkv")).join(" ");
         assert!(l.contains("-c:a flac"));
-        assert!(!ffmpeg_args(&lossless, 1920, 1080, 30, false, Path::new("/o.mkv")).join(" ").contains("pipe:3"));
+        assert!(!ffmpeg_args(&lossless, 1920, 1080, 30, None, Path::new("/o.mkv")).join(" ").contains("pipe:3"));
     }
 
     #[test]
     fn lossless_args_skip_conversion() {
         let o = EncodeOptions { lossless: true, crf: 18 };
-        let s = ffmpeg_args(&o, 1920, 1080, 30, false, Path::new("/o.mkv")).join(" ");
+        let s = ffmpeg_args(&o, 1920, 1080, 30, None, Path::new("/o.mkv")).join(" ");
         assert!(s.contains("libx264rgb"));
         assert!(s.contains("-qp 0"));
         assert!(!s.contains("scale="));

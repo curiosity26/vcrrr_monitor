@@ -53,8 +53,8 @@ pub trait Monitor1 {
     /// Monitor resolution (`0, 0`: standard modes). Before `open` it applies
     /// at plug-in.
     fn set_resolution(&self, width: u32, height: u32) -> zbus::Result<()>;
-    /// Applications playing sound now: (application, binary, pid, media).
-    fn list_audio_streams(&self) -> zbus::Result<Vec<(String, String, u32, String)>>;
+    /// Applications with sound: (application, binary, pid, playing now).
+    fn list_audio_streams(&self) -> zbus::Result<Vec<(String, String, u32, bool)>>;
 
     /// A recording ended (stopped, last client gone, or failed: `error`).
     #[zbus(signal)]

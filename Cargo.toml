@@ -13,9 +13,12 @@ repository = "https://github.com/curiosity26/vcrrr_monitor"
 [workspace.dependencies]
 vcrrr = { path = "crates/vcrrr", version = "0.1.0" }
 log = "0.4"
-nix = { version = "0.30", features = ["fs", "ioctl", "mman", "poll"] }
+nix = { version = "0.30", features = ["fs", "ioctl", "mman"] }
 tokio = { version = "1", default-features = false }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
+# Sound Scraper's capture crate (system / per-app audio via libpulse).
+# Pinned: https://github.com/curiosity26/sound-scraper/pull/92
+sound_scraper_capture = { git = "https://github.com/curiosity26/sound-scraper", rev = "62a686866519f7347bc803aa49115dac66796479" }
 
 [profile.release]
 debug = "line-tables-only"

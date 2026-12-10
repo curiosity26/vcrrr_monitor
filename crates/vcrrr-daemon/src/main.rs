@@ -294,11 +294,11 @@ async fn main() -> Result<()> {
             if streams.is_empty() {
                 eprintln!("no application is playing sound right now");
             }
-            println!("{:<24} {:<20} {:<8} PLAYING", "NAME", "BINARY", "PID");
-            for (app, binary, pid, media) in streams {
+            println!("{:<24} {:<20} {:<8} STATE", "NAME", "BINARY", "PID");
+            for (app, binary, pid, playing) in streams {
                 let dash = |s: String| if s.is_empty() { "-".to_string() } else { s };
-                let pid = if pid == 0 { "-".to_string() } else { pid.to_string() };
-                println!("{:<24} {:<20} {pid:<8} {media}", dash(app), dash(binary));
+                let state = if playing { "playing" } else { "paused" };
+                println!("{:<24} {:<20} {pid:<8} {state}", dash(app), dash(binary));
             }
         }
         Cmd::Pause => p.pause_recording().await?,

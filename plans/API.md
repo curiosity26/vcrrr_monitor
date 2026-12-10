@@ -232,7 +232,7 @@ The daemon is built on this library; apps can use it at any level:
 | `vcrrr::encode` | `Encoder` (ffmpeg child), `EncodeOptions`, `ffmpeg_args` |
 | `vcrrr::Device` | the char device: `connect`, `set_mode`, `start`/`stop`/`pause`/`resume`, `info`, `ring_info` |
 | `vcrrr::RingReader` | zero-copy frames: `next_frame()` returns a `Frame { header, pixels }` borrowing the reader, so it cannot outlive the pin |
-| `vcrrr::audio` | PipeWire capture: `AudioSource` (`None`, `System`, `Apps(names)`), `AudioCapture`, `list_streams()`, the pure linking logic |
+| `vcrrr::audio` | sound capture: `AudioSource` (`None`, `System`, `Apps(names)`), `AudioCapture` (mixed f32 in the output's `AudioFormat`), `list_streams()`; feature `audio` (default, needs libpulse-dev) |
 | `vcrrr::mirror` | GNOME mirroring (Mutter DisplayConfig): `plan`, `apply`, and the pure layout functions |
 | `vcrrr::uapi` | raw kernel ABI (structs, constants, ioctls) |
 
@@ -284,7 +284,7 @@ vcrrr-daemon`. Without systemd activation the bus runs `Exec=` directly.
 | `Open` | `() -> ()` | Plug the monitor in (if not already) and hold it for the caller. Counted per caller; a caller that leaves the bus is released automatically. |
 | `Close` | `() -> as` | Release one `Open`. When the last hold goes, a running recording is stopped (its files returned) and the monitor unplugged. |
 | `StartRecording` | `a{sv} -> s` | Start recording; returns the output file (created when the recording actually starts). Needs the monitor open. Waits up to 10 s for the compositor to show something on the monitor. Options: `output` (s, absolute path; default `~/Videos/vcrrr-<unix time>.mp4`/`.mkv`, extension added if missing), `lossless` (b), `crf` (u, 0-51), `wait_for_content` (b, default true, see below), `audio` (s: `system` default, `none`, `apps`), `audio_apps` (as: application names or binaries to record; implies `apps`). |
-| `ListAudioStreams` | `() -> a(ssus)` | Applications playing sound now: (application name, binary, pid, what it plays). Names for `audio_apps`. |
+| `ListAudioStreams` | `() -> a(ssub)` | Applications with sound: (application name, binary, pid, playing now), playing ones first. Names for `audio_apps`. |
 | `StopRecording` | `() -> (as, t, t)` | Stop and finalize. Returns the files, frames written, and how many of those are repeats of missed frames. |
 | `PauseRecording` / `ResumeRecording` | `() -> ()` | Paused time is not in the output. |
 | `SetResolution` | `(u width, u height) -> ()` | Monitor resolution (SET_MODE); `0, 0` for the standard modes. Call before `Open` to have the monitor appear at that size; while plugged in, the compositor re-reads the modes. Cleared at unplug. |
@@ -294,18 +294,22 @@ One recording at a time; any client may control it. Errors are
 an error if the recorder failed (the files are in the message and in
 `RecordingStopped`).
 
-**Sound.** Captured from PipeWire (`pw-record`) and muxed live: AAC
-192 kbit/s in MP4, FLAC in lossless MKV, 48 kHz stereo. `system` records
-the default output's monitor (everything audible). `apps` records only the
-playback streams whose `application.name` or `application.process.binary`
-matches a name (case-insensitive): an unconnected capture stream is linked
-port by port to them, re-checked every 250 ms, so new streams of those apps
-are included and nothing else (notification sounds, other apps) is. The
-apps keep playing to the speakers. Audio is paced by the clock like the
-video: stretches where PipeWire delivers nothing (an idle output suspends;
-an app not playing) become silence, paused time is dropped, so sound stays
-in step with the picture. Without PipeWire tools, `system` records video
-only (logged); `apps` fails.
+**Sound.** Captured through Sound Scraper's capture crate
+(`sound_scraper_capture`, PulseAudio client API, served by PipeWire too)
+and muxed live: AAC 192 kbit/s in MP4, FLAC in lossless MKV, at the
+output's own rate and channel count. `system` records the default output's
+monitor (everything audible). `apps` records only the named applications:
+each name matches (case-insensitively) an app name the sound server
+reports or a running process's binary; each matching app is captured with
+its child processes running the same program, by monitoring its own
+playback streams (`pa_stream_set_monitor_stream`), so nothing else
+(notification sounds, other apps) is recorded and the apps keep playing to
+the speakers. Several apps are mixed. An app must have a playback stream
+when the recording starts (else it is skipped; if no match can be captured,
+StartRecording fails); streams it opens later are picked up through
+sound-server events. Audio is paced by the clock like the video: silence
+fills gaps, paused time is dropped. Without a sound server, `system`
+records video only (logged); `apps` fails.
 
 **Waiting for content.** A compositor fills a freshly plugged-in monitor
 with black for a second or two (longer right after login) before its first

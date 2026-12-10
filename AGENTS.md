@@ -202,12 +202,13 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
 - Module swaps: the user manager can take > 2 min to stop after a big
   session (browser); the swap script waits up to 300 s
 
-- Audio ✅ (vcrrr::audio, PipeWire CLI tools): system sound by default,
-  `--audio-app` for chosen apps only (linked by port id; `pw-play` nodes
-  all share node.name, so never link by name), paced to the clock with
-  silence fill. ffmpeg's raw audio input must have `-probesize 32
-  -analyzeduration 0`, or it reads ~5 s of audio before any video and the
-  kernel drops frames meanwhile
+- Audio ✅ through Sound Scraper's capture crate (git dependency on
+  curiosity26/sound-scraper, `sound_scraper_capture`, pinned rev in the
+  root Cargo.toml; libpulse): system sound by default, `--audio-app` for
+  chosen apps (must be playing at start), mixed f32 at the output's rate,
+  paced to the clock with silence fill. ffmpeg's raw audio input must have
+  `-probesize 32 -analyzeduration 0`, or it reads ~5 s of audio before any
+  video and the kernel drops frames meanwhile. Build needs libpulse-dev
 
 ## Next Steps
 1. Ideas: microphone/voice-over; a GUI/tray client using the D-Bus API;

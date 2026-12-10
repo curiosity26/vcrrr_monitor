@@ -484,14 +484,14 @@ impl Monitor {
         Ok((s.files, s.frames, s.repeated))
     }
 
-    /// Applications playing sound right now, to choose names for the
-    /// "audio_apps" option: (application name, binary, pid, media name).
-    async fn list_audio_streams(&self) -> fdo::Result<Vec<(String, String, u32, String)>> {
+    /// Applications with sound, to choose names for the "audio_apps"
+    /// option: (application name, binary, pid, playing now), playing first.
+    async fn list_audio_streams(&self) -> fdo::Result<Vec<(String, String, u32, bool)>> {
         let streams = tokio::task::spawn_blocking(vcrrr::audio::list_streams)
             .await
             .map_err(failed)?
             .map_err(err_chain)?;
-        Ok(streams.into_iter().map(|s| (s.application, s.binary, s.pid, s.media)).collect())
+        Ok(streams.into_iter().map(|s| (s.application, s.binary, s.pid, s.playing)).collect())
     }
 
     /// Asks for a width x height monitor (0, 0: the standard modes). Before

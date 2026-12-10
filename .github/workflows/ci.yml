@@ -23,7 +23,8 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential linux-headers-generic ca-certificates curl git
+            build-essential linux-headers-generic ca-certificates curl git \
+            libpulse-dev pkg-config
       - uses: actions/checkout@v4
       - name: Kernel module (-Werror)
         run: |

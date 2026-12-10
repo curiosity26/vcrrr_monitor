@@ -26,8 +26,9 @@ vcrrr-daemon mirror                                  # mirror the main display o
 - Kernel headers for the running kernel (`linux-headers-$(uname -r)`) and a
   compiler (`build-essential`).
 - For the recorder: Rust 1.89+ (from `rustup`; distro packages are often
-  older), `ffmpeg` with libx264, and PipeWire's command-line tools
-  (`pipewire-bin`: `pw-record`, `pw-dump`, `pw-link`) for sound.
+  older), `ffmpeg` with libx264, and `libpulse-dev` + `pkg-config` to build
+  sound capture (it uses the PulseAudio client library, which PipeWire also
+  serves, so it works with either sound server).
 - `dkms` if you want the module rebuilt on kernel updates and, with Secure
   Boot on, signed so it can load.
 - `mirror` needs GNOME (it uses Mutter's display-config D-Bus API).
@@ -35,7 +36,7 @@ vcrrr-daemon mirror                                  # mirror the main display o
 On Ubuntu:
 
 ```sh
-sudo apt install build-essential linux-headers-$(uname -r) dkms ffmpeg
+sudo apt install build-essential linux-headers-$(uname -r) dkms ffmpeg libpulse-dev pkg-config
 curl https://sh.rustup.rs -sSf | sh     # or your distro's rustc/cargo, if 1.89+
 ```
 
@@ -133,9 +134,10 @@ vcrrr-daemon watch                        # print status changes as they happen
   pauses are left out.
 - Sound: everything you hear by default (AAC 192k; FLAC with
   `--lossless`). `--audio-app firefox` (repeatable) records only those
-  applications, matched by the name or binary `audio-apps` shows, so
-  notification sounds and other apps stay out; streams the app opens
-  later are picked up too. `--audio none` for a silent video.
+  applications (with their child processes), matched by the name or
+  binary `audio-apps` shows, so notification sounds and other apps stay
+  out. The app must be playing when the recording starts; streams it opens
+  later are picked up. `--audio none` for a silent video.
 - `record` starts at the first non-black frame after the monitor is
   plugged in (GNOME shows black for a second or two); `--no-wait` turns
   that off.
@@ -157,6 +159,9 @@ vcrrr-daemon watch                        # print status changes as they happen
   see `make doc` and `crates/vcrrr/examples/` (`grab_frame` saves one
   frame, `record_dbus` records through the service). The `client` feature
   (default) brings in zbus/tokio; without it the crate is synchronous.
+  The `audio` feature (default) captures sound through
+  [Sound Scraper](https://github.com/curiosity26/sound-scraper)'s capture
+  crate and needs `libpulse-dev` to build.
 - **D-Bus** (any language): service `org.vcrrr.Monitor1` on the session bus.
   `Open`/`Close` hold the monitor, `SetResolution`, `StartRecording(a{sv})`,
   `Stop/Pause/ResumeRecording`, change-notifying properties, and a
