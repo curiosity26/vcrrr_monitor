@@ -16,6 +16,7 @@ daemon/target/
 recordings/
 *.raw
 *.mp4
+*.mkv
 
 # Editor
 *.swp

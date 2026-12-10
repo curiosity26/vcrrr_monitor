@@ -167,130 +167,72 @@ These are all provided by the DRM core — our module just implements the callba
 
 ---
 
-## Daemon CLI API
+## Daemon: `vcrrr-daemon`
 
-### `vcrrr-daemon record`
+Rust crate in `daemon/`. One binary: `vcrrr-daemon serve` is a D-Bus service
+on the user's session bus; every other subcommand is a client of it. The
+service is started on demand by D-Bus activation and exits after 10 s with
+no clients and no recording, which closes the device and so unplugs the
+monitor.
 
-Start capturing frames to a directory.
+Recordings are encoded live by an `ffmpeg` child process fed raw frames on
+stdin (raw 4K frames are ~1 GB/s: too much for disk). Frames the daemon
+missed (kernel ring overwrote them because the encoder was behind) are
+replaced by repeating the previous frame, so a recording's duration always
+matches wall-clock time minus pauses.
 
-```
-vcrrr-daemon record [OPTIONS]
+| Mode | Codec / container | Colour |
+|------|-------------------|--------|
+| default | H.264 (x264 ultrafast) CRF 18, yuv420p, fragmented `.mp4` | converted to BT.709 limited range, all tags set |
+| `lossless` | H.264 RGB (libx264rgb) qp 0, `.mkv` | none: bit-exact RGB (`gbrp`) |
 
-OPTIONS:
-    -o, --output <DIR>       Output directory (default: ./capture_<timestamp>/)
-    -f, --format <FMT>       Frame format: raw|png (default: raw)
-        --fps <N>            Target FPS (default: 30, currently fixed)
-    -q, --quiet              Suppress progress output
-    -v, --verbose            Verbose logging
+Fragmented MP4 / MKV stay playable up to the last fragment if the daemon is
+killed mid-recording. A resolution change mid-recording starts a new file:
+`name.mp4`, `name-2.mp4`, ...
 
-OUTPUT:
-    Creates directory with frame files:
-        raw:  frame_000001.raw, frame_000002.raw, ...
-        png:  frame_000001.png, frame_000002.png, ...
-    Plus a manifest.json with metadata:
-        { "width": 3840, "height": 2160, "fps": 30,
-          "format": "raw", "frames": 150, "duration_s": 5.0 }
-```
+### D-Bus interface `org.vcrrr.Monitor1`
 
-### `vcrrr-daemon pause` / `vcrrr-daemon resume` / `vcrrr-daemon stop`
+Bus name `org.vcrrr.Monitor1`, object `/org/vcrrr/Monitor1`. Activation
+file: `daemon/data/org.vcrrr.Monitor1.service.in`.
 
-Control a running recording session via IPC (Unix socket or signal).
+| Method | Signature | Meaning |
+|--------|-----------|---------|
+| `Open` | `() -> ()` | Plug the monitor in (if not already) and hold it for the caller. Counted per caller; a caller that leaves the bus is released automatically. |
+| `Close` | `() -> as` | Release one `Open`. When the last hold goes, a running recording is stopped (its files returned) and the monitor unplugged. |
+| `StartRecording` | `a{sv} -> s` | Start recording; returns the output file. Needs the monitor open. Waits up to 10 s for the compositor to show something on the monitor. Options: `output` (s, absolute path; default `~/Videos/vcrrr-<unix time>.mp4`/`.mkv`, extension added if missing), `lossless` (b), `crf` (u, 0-51). |
+| `StopRecording` | `() -> (as, t, t)` | Stop and finalize. Returns the files, frames written, and how many of those are repeats of missed frames. |
+| `PauseRecording` / `ResumeRecording` | `() -> ()` | Paused time is not in the output. |
 
-```
-vcrrr-daemon pause           # Pause capture, retain buffer
-vcrrr-daemon resume          # Resume capture
-vcrrr-daemon stop            # Stop and finalize (write manifest)
-```
+One recording at a time; any client may control it. Errors are
+`org.freedesktop.DBus.Error.Failed` with a message.
 
-### `vcrrr-daemon encode`
+Properties (read-only, no change signals: poll): `Connected` (b),
+`Recording` (b), `Paused` (b), `Clients` (u), `Resolution` (s, `"3840x2160"`
+or `""`), `OutputFile` (s), `FramesWritten` (t), `FramesRepeated` (t).
 
-Encode captured frames to video.
-
-```
-vcrrr-daemon encode [OPTIONS]
-
-OPTIONS:
-    -i, --input <DIR>        Input directory with frame files
-    -o, --output <FILE>      Output video file (default: output.mp4)
-        --fps <N>            Frame rate (default: 30)
-        --codec <C>          Codec: h264|h265|av1 (default: h264)
-        --crf <N>            Quality: 0-51, lower=better (default: 23)
-        --preset <P>         x264 preset: ultrafast..placebo (default: medium)
-
-EXAMPLE:
-    vcrrr-daemon encode -i ~/recordings/session1/ -o session1.mp4
-```
-
-### `vcrrr-daemon info`
-
-Query device and session status.
+### CLI
 
 ```
-vcrrr-daemon info
-
-OUTPUT:
-    Device: /dev/vcrrr_monitor
-    Resolution: 3840x2160 @ 30fps
-    Format: XRGB8888
-    Ring slots: 3
-    Status: capturing (142 frames, 0 dropped)
+vcrrr-daemon monitor                 # plug the monitor in until Ctrl-C
+vcrrr-daemon record [-o FILE] [--lossless] [--crf N] [--duration SECS] [--delay SECS]
+                                     # record until Ctrl-C, `stop`, or --duration;
+                                     # --delay: plug in, wait, then record
+vcrrr-daemon pause | resume | stop   # control the current recording
+vcrrr-daemon info                    # status
+vcrrr-daemon serve                   # the service (D-Bus activation runs this)
 ```
 
----
+`record` holds the monitor (`Open`) for its lifetime; to arrange windows on
+the monitor first, either use `--delay` or keep `vcrrr-daemon monitor`
+running in another terminal.
 
-## Daemon Library API (Rust)
+### Build and install
 
-For integration with other Rust code (e.g. gpu-capture):
-
-```rust
-use vcrrr_daemon::{Device, Recorder, RecorderConfig};
-
-// Open the device
-let device = Device::open("/dev/vcrrr_monitor")?;
-
-// Query info
-let info = device.info()?;
-println!("{}x{} @ {}fps", info.width, info.height, info.fps);
-
-// Start recording
-let config = RecorderConfig {
-    output_dir: "/tmp/capture".into(),
-    format: FrameFormat::Raw,
-};
-let mut recorder = Recorder::new(device, config)?;
-recorder.start()?;
-
-// Read frames manually (if not using the built-in recorder)
-let frame = recorder.read_frame()?;
-println!("Frame {}: {}x{} @ {:?}", frame.seq, frame.width, frame.height, frame.timestamp);
-
-// Stop
-recorder.stop()?;
-```
-
----
-
-## Frame Data Layout
-
-### Raw Format (default)
-
-Each frame file contains exactly `width * height * 4` bytes:
-
-```
-Row 0: [R0 G0 B0 X0] [R1 G1 B1 X1] ... [R(w-1) G(w-1) B(w-1) X(w-1)]
-Row 1: ...
-...
-Row (h-1): ...
-```
-
-- Byte order: RGBA (little-endian u32, so R is lowest byte)
-- No padding between rows (stride == width * 4)
-- Alpha channel is typically 0xFF but not guaranteed
-
-### PNG Format
-
-Standard PNG with RGBA color type. Larger files but human-inspectable.
-Useful for debugging and frame-by-frame review.
+On the VM, as the desktop user: `tools/vm-cargo.sh install` (from the host)
+runs clippy (`-D warnings`), the unit tests and a release build, installs
+`~/.local/bin/vcrrr-daemon` and
+`~/.local/share/dbus-1/services/org.vcrrr.Monitor1.service`. Needs `ffmpeg`
+with libx264, the kernel module, and the udev rule (node access).
 
 ---
 
@@ -309,38 +251,3 @@ Useful for debugging and frame-by-frame review.
 | `-ENOMEM` | Out of memory (ring buffer allocation) |
 | `-EAGAIN` | No frame available (non-blocking read) |
 | `-EIO` | I/O error reading device |
-
----
-
-## Signals (Daemon)
-
-| Signal | Action |
-|--------|--------|
-| `SIGUSR1` | Pause recording |
-| `SIGUSR2` | Resume recording |
-| `SIGTERM` | Stop and finalize |
-| `SIGINT`  | Stop and finalize (same as SIGTERM) |
-| `SIGHUP`  | Reload configuration (future) |
-
----
-
-## Manifest File Format
-
-Written to `manifest.json` when recording stops:
-
-```json
-{
-    "version": 1,
-    "device": "/dev/vcrrr_monitor",
-    "width": 3840,
-    "height": 2160,
-    "fps": 30,
-    "pixel_format": "XRGB8888",
-    "frame_format": "raw",
-    "total_frames": 150,
-    "duration_seconds": 5.0,
-    "dropped_frames": 0,
-    "started_at": "2025-12-05T22:30:00Z",
-    "stopped_at": "2025-12-05T22:30:05Z"
-}
-```

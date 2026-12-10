@@ -1,0 +1,205 @@
+//! Live encoding: raw XRGB8888 frames piped into an ffmpeg child process.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use anyhow::{bail, Context, Result};
+
+/// How frames are encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeOptions {
+    /// Bit-exact H.264 in RGB (libx264rgb, qp 0) into .mkv. Otherwise
+    /// H.264 4:2:0 BT.709 at `crf` into fragmented .mp4.
+    pub lossless: bool,
+    /// x264 constant rate factor (0..=51, lower is better) for lossy mode.
+    pub crf: u32,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> Self {
+        Self { lossless: false, crf: 18 }
+    }
+}
+
+impl EncodeOptions {
+    pub fn extension(&self) -> &'static str {
+        if self.lossless {
+            "mkv"
+        } else {
+            "mp4"
+        }
+    }
+}
+
+/// ffmpeg arguments for one segment of `width`x`height` frames at `fps`.
+pub fn ffmpeg_args(opts: &EncodeOptions, width: u32, height: u32, fps: u32, out: &Path) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+        "-f", "rawvideo", "-pix_fmt", "bgr0",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    a.extend([
+        "-video_size".into(),
+        format!("{width}x{height}"),
+        "-framerate".into(),
+        fps.to_string(),
+        "-i".into(),
+        "pipe:0".into(),
+    ]);
+    if opts.lossless {
+        // Same bytes in, same bytes out: no colour conversion at all.
+        a.extend(["-c:v", "libx264rgb", "-preset", "ultrafast", "-qp", "0"].map(String::from));
+    } else {
+        // swscale would otherwise convert with BT.601 coefficients and tag
+        // nothing, which players read as BT.709: colours shift. Convert to
+        // BT.709 limited range and tag all four properties on the frames
+        // (setparams): with ffmpeg 8 the frames' unset tags win over the
+        // -color_* encoder options. yuv420p needs even dimensions.
+        a.extend([
+            "-vf".into(),
+            "crop=trunc(iw/2)*2:trunc(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,\
+             setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+                .into(),
+        ]);
+        a.extend(
+            [
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                "-color_range", "tv",
+                // Fragmented: a killed recording is still playable up to the
+                // last fragment.
+                "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+            ]
+            .map(String::from),
+        );
+        a.extend(["-crf".into(), opts.crf.min(51).to_string()]);
+    }
+    a.push(out.to_string_lossy().into_owned());
+    a
+}
+
+/// One output file being written by an ffmpeg process.
+pub struct Encoder {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stderr: Option<JoinHandle<String>>,
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Encoder {
+    pub fn spawn(opts: &EncodeOptions, width: u32, height: u32, fps: u32, path: PathBuf) -> Result<Self> {
+        let mut child = Command::new("ffmpeg")
+            .args(ffmpeg_args(opts, width, height, fps, &path))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("starting ffmpeg (is it installed?)")?;
+        let stdin = child.stdin.take();
+        let mut err = child.stderr.take().context("ffmpeg stderr")?;
+        // Drain stderr so ffmpeg never blocks on it; keep the tail for errors.
+        let stderr = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = err.read_to_string(&mut s);
+            let tail_start = s.len().saturating_sub(2000);
+            let tail_start = (tail_start..s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(s.len());
+            s[tail_start..].to_string()
+        });
+        log::info!("encoding {width}x{height} to {}", path.display());
+        Ok(Self { child, stdin, stderr: Some(stderr), path, width, height })
+    }
+
+    pub fn write_frame(&mut self, pixels: &[u8]) -> Result<()> {
+        let stdin = self.stdin.as_mut().context("encoder already finished")?;
+        if let Err(e) = stdin.write_all(pixels) {
+            let tail = self.collect_stderr();
+            bail!("ffmpeg stopped accepting frames ({e}): {tail}");
+        }
+        Ok(())
+    }
+
+    fn collect_stderr(&mut self) -> String {
+        // Closing stdin first lets an ffmpeg that is still running exit.
+        self.stdin = None;
+        let _ = self.child.wait();
+        self.stderr.take().and_then(|h| h.join().ok()).unwrap_or_default()
+    }
+
+    /// Ends the stream and waits for ffmpeg to finalize the file.
+    pub fn finish(mut self) -> Result<PathBuf> {
+        self.stdin = None;
+        let status = self.child.wait().context("waiting for ffmpeg")?;
+        let tail = self.stderr.take().and_then(|h| h.join().ok()).unwrap_or_default();
+        if !status.success() {
+            bail!("ffmpeg failed ({status}): {}", tail.trim());
+        }
+        Ok(std::mem::take(&mut self.path))
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if self.stdin.is_some() || self.stderr.is_some() {
+            let _ = self.collect_stderr();
+        }
+    }
+}
+
+/// Shared so the recorder thread and status queries see the same segment.
+pub type SharedPaths = Arc<Mutex<Vec<PathBuf>>>;
+
+/// Path of segment `index` (0-based): `base` itself, then `stem-2.ext`, ...
+pub fn segment_path(base: &Path, index: usize) -> PathBuf {
+    if index == 0 {
+        return base.to_path_buf();
+    }
+    let stem = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = match base.extension() {
+        Some(ext) => format!("{stem}-{}.{}", index + 1, ext.to_string_lossy()),
+        None => format!("{stem}-{}", index + 1),
+    };
+    base.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_paths() {
+        let b = Path::new("/v/rec.mp4");
+        assert_eq!(segment_path(b, 0), PathBuf::from("/v/rec.mp4"));
+        assert_eq!(segment_path(b, 1), PathBuf::from("/v/rec-2.mp4"));
+        assert_eq!(segment_path(Path::new("/v/rec"), 2), PathBuf::from("/v/rec-3"));
+    }
+
+    #[test]
+    fn lossy_args_tag_bt709_and_fragment() {
+        let a = ffmpeg_args(&EncodeOptions::default(), 3840, 2160, 30, Path::new("/o.mp4"));
+        let s = a.join(" ");
+        assert!(s.contains("-pix_fmt bgr0 -video_size 3840x2160 -framerate 30 -i pipe:0"));
+        assert!(s.contains("out_color_matrix=bt709"));
+        assert!(s.contains("setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"));
+        assert!(s.contains("-colorspace bt709"));
+        assert!(s.contains("-crf 18"));
+        assert!(s.contains("frag_keyframe"));
+        assert_eq!(a.last().unwrap(), "/o.mp4");
+    }
+
+    #[test]
+    fn lossless_args_skip_conversion() {
+        let o = EncodeOptions { lossless: true, crf: 18 };
+        let s = ffmpeg_args(&o, 1920, 1080, 30, Path::new("/o.mkv")).join(" ");
+        assert!(s.contains("libx264rgb"));
+        assert!(s.contains("-qp 0"));
+        assert!(!s.contains("scale="));
+        assert_eq!(o.extension(), "mkv");
+    }
+}

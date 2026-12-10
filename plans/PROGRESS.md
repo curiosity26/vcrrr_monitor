@@ -181,3 +181,37 @@ Also: `prlctl exec` round-trips are expensive. Batch queries into single shell i
 | Ring memory | 3 × 33 MB vmalloc, allocated on START, freed on DISCONNECT | Sized for the largest mode so mode changes need no realloc; nothing held while unplugged. |
 | Reader/producer exclusion | Per-slot rw_semaphore + seq re-check | Readers can copy different slots concurrently; a reader never sees a half-written frame. |
 | Node access | udev `uaccess` tag | Same model as /dev/dri/card*: the active seat user, which is who runs the on-demand daemon. |
+
+---
+
+## 2026-12-10 — Daemon
+
+### What Happened
+
+- `daemon/` (Rust, zbus/tokio): on-demand D-Bus service org.vcrrr.Monitor1
+  with Open/Close (per-client holds, released when a client leaves the bus),
+  Start/Stop/Pause/ResumeRecording, polled status properties, idle exit; the
+  same binary is the CLI.
+- Live encoding through an ffmpeg child: H.264 CRF 18 yuv420p BT.709 (fully
+  tagged via setparams) in fragmented MP4, or lossless libx264rgb qp 0 MKV.
+  Missed frames are filled by repeating the previous one.
+- Measured on the VM before choosing: 4K x264 ultrafast ~85 fps encode-only,
+  lossless x264rgb ~72 fps, FFV1 ~27 fps (too slow); raw frames ~1 GB/s.
+- Verified in the GNOME session at 3840x2160: 151 frames / 5 s, 0 missed;
+  pause excluded; kill -9 of the client finalizes the file and unplugs;
+  idle exit; decoded frame looks right.
+- Bug found by the e2e test: the recorder thread started before START, and
+  read() before START is EOF, so most recordings had 0 frames. The reader
+  fd is opened before START, its thread started after.
+
+### Decisions Log Addendum
+
+| Decision | Choice | Rationale |
+|----------|--------|-----------|
+| Raw frames to disk | Dropped for live encoding | 4K30 raw is ~1 GB/s; the VM's 8 GB free lasts ~9 s. |
+| Default output | H.264 CRF 18 yuv420p BT.709, fragmented MP4 | Visually lossless, plays anywhere, survives a crash. `--lossless` for bit-exact RGB. |
+| Encoder integration | ffmpeg child process, frames on stdin | No libav bindings to build/version; ffmpeg 8 is on the system. |
+| Missed frames | Repeat the previous frame | Keeps constant 30 fps with real-time duration. |
+| Rust toolchain | rustup on the VM, as the desktop user | No Linux linker on the Mac; mirrors how the module is built. ~0.9 GB of disk with deps. |
+| Service lifetime | D-Bus activation, idle exit after 10 s | Apps just call the bus name; nothing runs (or stays plugged in) when unused. |
+

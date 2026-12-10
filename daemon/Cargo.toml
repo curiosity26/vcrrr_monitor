@@ -1,0 +1,20 @@
+[package]
+name = "vcrrr-daemon"
+version = "0.1.0"
+edition = "2021"
+description = "On-demand D-Bus service and CLI that records the vcrrr_monitor virtual display"
+license = "GPL-2.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+env_logger = "0.11"
+futures-util = { version = "0.3", default-features = false }
+log = "0.4"
+nix = { version = "0.30", features = ["ioctl"] }
+tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[profile.release]
+debug = 1

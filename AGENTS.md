@@ -29,6 +29,17 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
   `.clang-tidy` (C/kernel-specific; analyzer core findings fail the check). The test step
   SKIPs (no automated insmod test yet).
 
+- **Daemon (Rust):** `tools/vm-cargo.sh [install]` builds `daemon/` on the
+  VM as `parallels` with its rustup toolchain (~/.cargo/bin; the Mac cannot
+  link Linux binaries): clippy `-D warnings`, `cargo test`, release build;
+  `install` puts the binary in ~/.local/bin and the D-Bus activation file
+  in ~/.local/share/dbus-1/services. Target dir ~/.cache/vcrrr-daemon-target
+  (/tmp is a 1.7 GB tmpfs: never put large files there). Cargo.lock is
+  copied back to the host
+- **Daemon e2e (needs the user logged in; the monitor appears briefly):**
+  as parallels with `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus`:
+  `vcrrr-daemon record -o /tmp/x.mp4 --duration 5`, then `ffprobe`
+
 ## Architecture Decisions
 - **Kernel module language:** C (standard for DRM/KMS, all existing virtual display drivers are C)
 - **Daemon language:** Rust (file I/O, error handling benefit from type system)
@@ -97,6 +108,7 @@ driver/              Kernel module (C)
   vcrrr_monitor_drv.c  Main DRM driver + probe/init logic
   vcrrr_capture.c    Char device + ioctls (capture timer/ring still stubs)
 tests/               Userspace tests run on the VM (ioctl + capture)
+daemon/              Rust daemon: D-Bus service + CLI (vcrrr-daemon)
 udev/                70-vcrrr-monitor.rules (uaccess for /dev/vcrrr_monitor)
 .agents/             c-cpp-guardrails settings
 daemon/              Userspace daemon (Rust) — not yet created
@@ -133,6 +145,14 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
   uaccess udev rule: both tests pass; Virtual-17 extends the desktop at
   (1504,0); capture 29.97 fps at 3840x2160, the frame shows the wallpaper ✅
 
+- Daemon ✅ (`daemon/`, plans/API.md): on-demand D-Bus service
+  org.vcrrr.Monitor1 + CLI; live ffmpeg encode (H.264 CRF 18 BT.709 .mp4,
+  or lossless RGB .mkv). Verified in the GNOME session: 4K30 with 0 missed
+  frames (ffmpeg ~1 core), pause excluded from output, `kill -9` of the
+  client finalizes the file and unplugs, idle exit after 10 s
+
 ## Next Steps
-1. Daemon (on demand, D-Bus/socket activated): OpenMonitor -> CONNECT,
-   Start/StopRecording -> START/STOP; exits (and unplugs) when idle
+1. Notify property changes (PropertiesChanged) instead of requiring polling
+2. Decide whether frames should be timed by kernel timestamps (VFR) rather
+   than repeat-to-fill CFR
+3. A systemd user unit as an alternative to plain D-Bus activation

@@ -1,5 +1,13 @@
 # VCMonitor — Virtual Monitor Driver & Capture Pipeline
 
+> **Status (2026-12-10):** kernel module and daemon work end to end; see
+> plans/API.md for the current interfaces and plans/PROGRESS.md for
+> decisions. Two changes from the design below: the connector starts
+> disconnected and is plugged in by the CONNECT ioctl (Mutter ignores a
+> hot-added card whose connector is already connected), and the daemon
+> encodes live through ffmpeg instead of writing raw frames (4K raw is
+> ~1 GB/s, the VM has 8 GB free). The daemon is an on-demand D-Bus service.
+
 ## Overview
 
 A Linux kernel module that registers a virtual 4K@30fps display with the OS, plus a userspace daemon that captures framebuffer data and writes raw frames to disk for later H.264 encoding.
