@@ -1,0 +1,45 @@
+# Builds the kernel module against Ubuntu 26.04's kernel headers and runs
+# the daemon's checks, on x86_64 and arm64. Nothing is loaded or run on the
+# runners' kernels: this is a compile/lint/unit-test gate.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:26.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential linux-headers-generic ca-certificates curl git
+      - uses: actions/checkout@v4
+      - name: Kernel module (-Werror)
+        run: |
+          KVER=$(ls /lib/modules | sort -V | tail -n 1)
+          echo "building against $KVER"
+          make module KVER="$KVER" KCFLAGS=-Werror
+      - name: Test programs
+        run: |
+          for t in tests/*.c; do
+            gcc -std=gnu11 -Wall -Wextra -Werror -O2 -o "/tmp/$(basename "$t" .c)" "$t"
+          done
+      - name: Rust toolchain
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Daemon (clippy -D warnings, tests, release build)
+        run: |
+          make check
+          make daemon

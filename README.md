@@ -1,49 +1,172 @@
-# VCMonitor
+# vcrrr_monitor
 
-Virtual monitor driver + capture pipeline for Linux.
+A virtual monitor for Linux that you can record.
 
-A kernel module that creates a virtual 4K@30fps display, captures framebuffer data
-at 30fps into a ring buffer, and exposes it via a character device. A userspace
-daemon reads frames and writes them to disk for later H.264 encoding.
+`vcrrr_monitor` is a kernel module that adds a real display to your desktop:
+GNOME (or any KMS compositor) sees a new monitor, you can drag windows onto
+it, mirror your main display to it, or give it to an app as a render target.
+Everything shown on it is captured at a steady 30 fps, bit-exact, and handed
+to userspace through `/dev/vcrrr_monitor`.
 
-## Quick Start
+`vcrrr-daemon` is the recorder: an on-demand D-Bus service (and CLI) that
+plugs the monitor in, records it to H.264 video live, and unplugs it again.
+Apps can drive it over D-Bus, or talk to the device directly.
 
-```bash
-# Build the kernel module
-cd driver && make
-
-# Load it
-sudo insmod vcrrr_monitor.ko
-
-# Check it appeared
-ls /sys/class/drm/   # should show card2 (or similar) with our connector
-
-# Build the daemon
-cd daemon && cargo build --release
-
-# Record
-sudo ./target/release/vcrrr-daemon record -o ~/capture_test/
-
-# Encode
-sudo ./target/release/vcrrr-daemon encode -i ~/capture_test/ -o output.mp4
-```
-
-## Project Structure
-
-```
-driver/          Kernel module (C) — DRM virtual display + capture char device
-daemon/          Userspace daemon (Rust) — reads frames, writes to disk, encodes
-plans/           Architecture and API documentation
-tools/           Helper scripts and test programs
+```sh
+vcrrr-daemon record -o ~/Videos/demo.mp4 --delay 5   # plug in, 5 s to arrange windows, record until Ctrl-C
+vcrrr-daemon mirror                                  # mirror the main display onto it (another terminal: record)
 ```
 
 ## Requirements
 
-- Linux kernel 6.x+ with DRM/KMS support
-- Kernel headers matching running kernel
-- Rust toolchain (for daemon)
-- ffmpeg + libx264 (for encoding)
+- **Linux 6.19 or newer** (it uses the DRM vblank-timer helpers added in
+  6.19). Developed and tested on Ubuntu 26.04, kernel 7.0, on arm64.
+- Kernel headers for the running kernel (`linux-headers-$(uname -r)`) and a
+  compiler (`build-essential`).
+- For the recorder: Rust 1.89+ (from `rustup`; distro packages are often
+  older), and `ffmpeg` with libx264.
+- `dkms` if you want the module rebuilt on kernel updates and, with Secure
+  Boot on, signed so it can load.
+- `mirror` needs GNOME (it uses Mutter's display-config D-Bus API).
+
+On Ubuntu:
+
+```sh
+sudo apt install build-essential linux-headers-$(uname -r) dkms ffmpeg
+curl https://sh.rustup.rs -sSf | sh     # or your distro's rustc/cargo, if 1.89+
+```
+
+## Build and install
+
+There is no configure step: the module builds against your running kernel's
+headers, the daemon with cargo.
+
+```sh
+make                         # module + daemon (or: make module / make daemon)
+make check                   # daemon unit tests + clippy (optional)
+```
+
+### The kernel module
+
+With **Secure Boot on** (typical on a real machine), use DKMS: it signs the
+module with your machine's MOK key and rebuilds it for every new kernel. The
+first time, Ubuntu asks you to set a MOK password and enroll the key on the
+next reboot.
+
+```sh
+sudo make dkms-install       # module via DKMS + udev rule
+```
+
+Without Secure Boot (VMs, or if you prefer), install it for the running kernel:
+
+```sh
+sudo make install            # module into /lib/modules/$(uname -r)/updates + udev rule
+```
+
+Then load it, now and (optionally) at every boot:
+
+```sh
+sudo modprobe vcrrr_monitor
+sudo make install-autoload   # /etc/modules-load.d/vcrrr_monitor.conf
+```
+
+Loading it does not change your desktop: the virtual monitor starts
+*unplugged* and only appears while something holds it (the recorder does).
+
+The udev rule (`udev/70-vcrrr-monitor.rules`) gives the user at the active
+local seat access to `/dev/vcrrr_monitor`, the same way `/dev/dri/card*` is
+granted, so the recorder never needs root.
+
+### The recorder
+
+As your desktop user (no sudo):
+
+```sh
+make install-user            # ~/.local/bin/vcrrr-daemon + D-Bus activation + systemd user unit
+```
+
+Make sure `~/.local/bin` is on your `PATH`. The service starts itself on the
+first D-Bus call and exits after 10 s idle; its log is
+`journalctl --user -u vcrrr-daemon`.
+
+### Uninstall
+
+```sh
+make uninstall-user
+sudo make uninstall
+```
+
+### Troubleshooting
+
+- **`modprobe` says "Key was rejected by service":** Secure Boot is on and
+  the module is unsigned. Use `sudo make dkms-install` (and enroll the MOK
+  key when asked at the next boot).
+- **The monitor never appears after reloading or reinstalling the module
+  while logged in:** GNOME (Mutter 50) keeps a stale entry for the removed
+  card and ignores the new one ("Failed to hotplug secondary gpu ...:
+  device already present" in `journalctl --user`). Log out and back in.
+  Loading the module for the first time while logged in is fine.
+- **`make` fails on missing `drm/drm_vblank_helper.h`:** the kernel is older
+  than 6.19.
+
+## Usage
+
+```sh
+vcrrr-daemon monitor [--size 2560x1440]   # plug the monitor in until Ctrl-C
+vcrrr-daemon record [-o FILE] [--lossless] [--crf N] [--duration S] [--delay S] [--size WxH] [--no-wait]
+vcrrr-daemon pause | resume | stop        # control the current recording from anywhere
+vcrrr-daemon mirror                       # mirror the main display at its own resolution (GNOME)
+vcrrr-daemon info                         # status
+vcrrr-daemon watch                        # print status changes as they happen
+```
+
+- Default output: H.264 CRF 18, BT.709, fragmented MP4 in `~/Videos`
+  (playable even if the recorder is killed). `--lossless`: bit-exact RGB
+  H.264 in MKV.
+- The video is constant 30 fps and real-time: missed frames are filled,
+  pauses are left out.
+- `record` starts at the first non-black frame after the monitor is
+  plugged in (GNOME shows black for a second or two); `--no-wait` turns
+  that off.
+- To arrange windows before recording, keep `vcrrr-daemon monitor` running
+  in one terminal and start `record` in another, or use `--delay`.
+
+## Using it from other programs
+
+- **D-Bus** (any language): service `org.vcrrr.Monitor1` on the session bus.
+  `Open`/`Close` hold the monitor, `SetResolution`, `StartRecording(a{sv})`,
+  `Stop/Pause/ResumeRecording`, change-notifying properties, and a
+  `RecordingStopped` signal. See [plans/API.md](plans/API.md).
+- **The device** (C, or anything with ioctl/mmap): `driver/vcrrr_ioctl.h` is
+  the UAPI. CONNECT plugs the monitor in, START captures, frames come from
+  `read()` or zero-copy from an mmap'ed ring. See [plans/API.md](plans/API.md)
+  and the test programs in `tests/`.
+
+## How it works
+
+The module is a DRM/KMS driver with one virtual connector, CRTC and plane.
+The compositor renders into shared-memory framebuffers; a 30 Hz hrtimer
+copies the visible one into a 3-slot ring, stamping each frame with its
+tick time. The recorder maps the ring, places frames on that 30 Hz grid,
+and pipes them into `ffmpeg`. Design notes and decisions:
+[plans/ARCHITECTURE.md](plans/ARCHITECTURE.md),
+[plans/PROGRESS.md](plans/PROGRESS.md).
+
+## Development
+
+`AGENTS.md` describes the development setup (a Parallels VM driven from a
+macOS host through `tools/vm-*.sh`), the test programs in `tests/`, and
+known gotchas. On a Linux machine you can work natively: `make`,
+`make check`, and the tests in `tests/` (build with
+`gcc -Wall -Wextra -Werror -o t tests/vcrrr_capture_test.c`, run with the
+module loaded inside a GNOME session).
 
 ## Status
 
-🚧 In progress — see `plans/ARCHITECTURE.md` for the full plan.
+Working end to end on GNOME (Wayland) in an arm64 VM: plug-in on demand,
+4K30 capture with no missed frames, live H.264 encoding, mirroring.
+Not yet tried on x86 or on bare metal with a real GPU.
+
+## License
+
+GPL-2.0-only (see [LICENSE](LICENSE)).

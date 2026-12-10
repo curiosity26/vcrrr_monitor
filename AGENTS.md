@@ -14,11 +14,13 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
 ## Build & Test
 - **VM access:** `prlctl exec "Ubuntu 24.04.3 ARM64" /bin/sh` (pipe commands via stdin)
 - **File transfer:** `cat file | timeout 15 prlctl exec "Ubuntu 24.04.3 ARM64" /bin/sh -c 'cat > /path'`
-- **Build:** `cd /tmp/vcrrr_src && make KDIR=/lib/modules/$(uname -r)/build`
-- **Load:** `rmmod vcrrr_monitor 2>/dev/null; insmod /tmp/vcrrr_src/vcrrr_monitor.ko`
+- **Build/install on a Linux machine:** top-level `Makefile` (see README):
+  `make`, `make check`, `sudo make install` or `sudo make dkms-install`,
+  `make install-user`. CI (.github/workflows/ci.yml) builds the module
+  against Ubuntu 26.04 headers and runs the daemon checks on x86_64 and arm64
+- **Load (dev VM):** `insmod /tmp/vcrrr_guardrails/driver/vcrrr_monitor.ko`
 - **Check:** `dmesg | grep vcrrr; ls /sys/class/drm/`
 - Kernel headers at `/usr/src/linux-headers-$(uname -r)/` (7.0.0-44-generic since 2026-12-08)
-- Module source synced to VM at `/tmp/vcrrr_src/`
 - **Guardrails check:** `~/.claude/skills/c-cpp-guardrails/scripts/check.sh` runs
   `tools/vm-build.sh`, which copies `driver/` and `tests/` into a fresh
   `/tmp/vcrrr_guardrails/` on the VM (same layout), builds the module with
@@ -86,6 +88,12 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
   /sys/class/drm/card0-Virtual-17/status`, wait > 3 s, `echo on > ...`
   (`detect` returns to normal). A Mutter started after insmod (boot,
   VT resume) reads everything and is fine
+- Mutter (50) does not drop a secondary GPU when its card is removed: after
+  rmmod/modprobe -r and a reload while a session runs, it logs "device
+  already present" and never uses the new card. Unload/reload only with no
+  session using it (log out, or swap via gdm as above). `sudo make
+  uninstall` unloads the module (Mutter closes card0 while no monitor is
+  plugged in, so it is not held)
 - Mutter debug logs for the greeter: `systemctl --machine=gdm-greeter@.host
   --user set-environment MUTTER_DEBUG=kms,backend`, restart gdm, read
   `journalctl _PID=<gnome-shell>`; `unset-environment` afterwards
