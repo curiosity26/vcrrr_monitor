@@ -5,7 +5,8 @@
 # running kernel's headers (kbuild), the daemon with cargo.
 #
 #   make                      build the module and the daemon
-#   make check                daemon unit tests + clippy
+#   make check                Rust unit tests + clippy
+#   make doc                  the vcrrr library's API docs (target/doc)
 #   sudo make install         module (for the running kernel), udev rule
 #   sudo make dkms-install    module via DKMS instead (rebuilds on kernel
 #                             updates; signed for Secure Boot on Ubuntu)
@@ -22,12 +23,12 @@ UDEVDIR    ?= /etc/udev/rules.d
 USER_BIN   ?= $(HOME)/.local/bin
 USER_DATA  ?= $(HOME)/.local/share
 CARGO      ?= cargo
-CARGO_TARGET_DIR ?= $(CURDIR)/daemon/target
+CARGO_TARGET_DIR ?= $(CURDIR)/target
 export CARGO_TARGET_DIR
 
 DAEMON_BIN := $(CARGO_TARGET_DIR)/release/vcrrr-daemon
 
-.PHONY: all module daemon check clean install install-module install-udev \
+.PHONY: all module daemon check doc clean install install-module install-udev \
 	install-autoload dkms-install dkms-uninstall uninstall install-user \
 	uninstall-user
 
@@ -38,15 +39,20 @@ module:
 	$(MAKE) -C driver KDIR=$(KDIR)
 
 daemon:
-	$(CARGO) build --release --manifest-path daemon/Cargo.toml
+	$(CARGO) build --release -p vcrrr-daemon
 
+# Lints the library with and without its default `client` feature too.
 check:
-	$(CARGO) clippy --all-targets --manifest-path daemon/Cargo.toml -- -D warnings
-	$(CARGO) test --manifest-path daemon/Cargo.toml
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
+	$(CARGO) clippy -p vcrrr --no-default-features --all-targets -- -D warnings
+	$(CARGO) test --workspace
+
+doc:
+	$(CARGO) doc --no-deps -p vcrrr
 
 clean:
 	$(MAKE) -C driver KDIR=$(KDIR) clean
-	$(CARGO) clean --manifest-path daemon/Cargo.toml
+	$(CARGO) clean
 
 # --- system (root) ---------------------------------------------------------
 
@@ -93,9 +99,9 @@ uninstall: dkms-uninstall
 install-user: daemon
 	install -D -m 755 $(DAEMON_BIN) $(USER_BIN)/vcrrr-daemon
 	install -d $(USER_DATA)/dbus-1/services $(USER_DATA)/systemd/user
-	sed 's|@BINDIR@|$(USER_BIN)|' daemon/data/org.vcrrr.Monitor1.service.in \
+	sed 's|@BINDIR@|$(USER_BIN)|' crates/vcrrr-daemon/data/org.vcrrr.Monitor1.service.in \
 		> $(USER_DATA)/dbus-1/services/org.vcrrr.Monitor1.service
-	sed 's|@BINDIR@|$(USER_BIN)|' daemon/data/vcrrr-daemon.service.in \
+	sed 's|@BINDIR@|$(USER_BIN)|' crates/vcrrr-daemon/data/vcrrr-daemon.service.in \
 		> $(USER_DATA)/systemd/user/vcrrr-daemon.service
 	-systemctl --user daemon-reload
 

@@ -31,9 +31,12 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
   `.clang-tidy` (C/kernel-specific; analyzer core findings fail the check). The test step
   SKIPs (no automated insmod test yet).
 
-- **Daemon (Rust):** `tools/vm-cargo.sh [install]` builds `daemon/` on the
-  VM as `parallels` with its rustup toolchain (~/.cargo/bin; the Mac cannot
-  link Linux binaries): clippy `-D warnings`, `cargo test`, release build;
+- **Rust workspace** (root Cargo.toml: `crates/vcrrr` library,
+  `crates/vcrrr-daemon` CLI/service on top): `tools/vm-cargo.sh [install]`
+  builds it on the VM as `parallels` with its rustup toolchain
+  (~/.cargo/bin; the Mac cannot link Linux binaries): clippy `-D warnings`
+  (also the library without its `client` feature), `cargo test
+  --workspace`, release build;
   `install` puts the binary in ~/.local/bin and the D-Bus activation file
   in ~/.local/share/dbus-1/services. Target dir ~/.cache/vcrrr-daemon-target
   (/tmp is a 1.7 GB tmpfs: never put large files there). Cargo.lock is
@@ -122,7 +125,8 @@ driver/              Kernel module (C)
   vcrrr_monitor_drv.c  Main DRM driver + probe/init logic
   vcrrr_capture.c    Char device + ioctls (capture timer/ring still stubs)
 tests/               Userspace tests run on the VM (ioctl + capture)
-daemon/              Rust daemon: D-Bus service + CLI (vcrrr-daemon)
+crates/vcrrr/        Rust library (device, zero-copy frames, recorder, D-Bus client, mirror)
+crates/vcrrr-daemon/ Rust D-Bus service + CLI on top of the library
 udev/                70-vcrrr-monitor.rules (uaccess for /dev/vcrrr_monitor)
 .agents/             c-cpp-guardrails settings
 daemon/              Userspace daemon (Rust) — not yet created

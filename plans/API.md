@@ -221,9 +221,29 @@ These are all provided by the DRM core — our module just implements the callba
 
 ---
 
+## Rust library: `vcrrr` (`crates/vcrrr`)
+
+The daemon is built on this library; apps can use it at any level:
+
+| Module | What |
+|--------|------|
+| `vcrrr::client` | `Monitor1Proxy` (the D-Bus interface below, typed) and `StartOptions` (builds `StartRecording`'s `a{sv}`); `BUS_NAME`, `OBJECT_PATH` |
+| `vcrrr::record` | `Recording::spawn(device, RecordOptions)`: the in-process recorder (Timeline, content wait, segments); `Stats`, `Summary` |
+| `vcrrr::encode` | `Encoder` (ffmpeg child), `EncodeOptions`, `ffmpeg_args` |
+| `vcrrr::Device` | the char device: `connect`, `set_mode`, `start`/`stop`/`pause`/`resume`, `info`, `ring_info` |
+| `vcrrr::RingReader` | zero-copy frames: `next_frame()` returns a `Frame { header, pixels }` borrowing the reader, so it cannot outlive the pin |
+| `vcrrr::mirror` | GNOME mirroring (Mutter DisplayConfig): `plan`, `apply`, and the pure layout functions |
+| `vcrrr::uapi` | raw kernel ABI (structs, constants, ioctls) |
+
+Errors: `vcrrr::Error` (`Device { op, errno }`, `Open`, `Encoder`,
+`InvalidResolution`, `DBus`, ...); `Error::errno()` gives the kernel's
+errno for device errors (see Error Codes). Feature `client` (default)
+enables `client` and `mirror` (zbus on tokio). Examples:
+`crates/vcrrr/examples/`.
+
 ## Daemon: `vcrrr-daemon`
 
-Rust crate in `daemon/`. One binary: `vcrrr-daemon serve` is a D-Bus service
+Rust crate in `crates/vcrrr-daemon`, built on `vcrrr`. One binary: `vcrrr-daemon serve` is a D-Bus service
 on the user's session bus; every other subcommand is a client of it. The
 service is started on demand by D-Bus activation and exits after 10 s with
 no clients and no recording, which closes the device and so unplugs the
@@ -252,9 +272,9 @@ MKV in clusters. A resolution change mid-recording starts a new file:
 ### D-Bus interface `org.vcrrr.Monitor1`
 
 Bus name `org.vcrrr.Monitor1`, object `/org/vcrrr/Monitor1`. Activation
-file: `daemon/data/org.vcrrr.Monitor1.service.in`, which hands activation to
-the systemd user unit `vcrrr-daemon.service`
-(`daemon/data/vcrrr-daemon.service.in`, `Type=dbus`): logs in
+file: `crates/vcrrr-daemon/data/org.vcrrr.Monitor1.service.in`, which hands
+activation to the systemd user unit `vcrrr-daemon.service`
+(`crates/vcrrr-daemon/data/vcrrr-daemon.service.in`, `Type=dbus`): logs in
 `journalctl --user -u vcrrr-daemon`, status in `systemctl --user status
 vcrrr-daemon`. Without systemd activation the bus runs `Exec=` directly.
 

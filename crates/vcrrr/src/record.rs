@@ -1,17 +1,18 @@
-//! One recording: a thread that reads frames from the device and feeds the
-//! encoder, keeping the output's timing real-time when frames are dropped.
+//! In-process recording: a thread that reads frames from the device and
+//! feeds the encoder, keeping the output's timing real-time when frames are
+//! missed. This is what `vcrrr-daemon` runs; use it directly to record
+//! without the D-Bus service.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
-
-use crate::device::{Device, RingMap};
-use crate::encoder::{segment_path, EncodeOptions, Encoder, SharedPaths};
-use crate::uapi::FRAME_DISCONT;
+use crate::device::{Device, RingReader};
+use crate::encode::{segment_path, EncodeOptions, Encoder};
+use crate::error::{Error, Result};
+use crate::uapi::{FRAME_DISCONT, FPS};
 
 /// A gap longer than this (10 s at 30 fps) is not padded with repeats: the
 /// timeline restarts instead.
@@ -80,7 +81,8 @@ pub fn is_black(pixels: &[u8], width: u32, height: u32, stride: u32) -> bool {
     })
 }
 
-#[derive(Default)]
+/// Live counters of a [`Recording`].
+#[derive(Debug, Default)]
 pub struct Stats {
     /// Frames written to the output, repeats included.
     pub frames_written: AtomicU64,
@@ -92,46 +94,93 @@ pub struct Stats {
     pub waiting_for_content: AtomicBool,
 }
 
+/// What a finished [`Recording`] wrote.
+#[derive(Debug, Clone, Default)]
 pub struct Summary {
+    /// Output files: more than one if the resolution changed mid-recording.
     pub files: Vec<PathBuf>,
     pub frames_written: u64,
     pub frames_repeated: u64,
 }
 
+/// How to record.
+#[derive(Debug, Clone)]
+pub struct RecordOptions {
+    /// Output file; with a resolution change, later files are named
+    /// `stem-2.ext`, `stem-3.ext`, ...
+    pub output: PathBuf,
+    pub encode: EncodeOptions,
+    /// Frame rate of the capture (the device's `Info::fps`).
+    pub fps: u32,
+    /// Drop leading all-black frames until the first frame with content or
+    /// this deadline, whichever comes first (a compositor shows black on a
+    /// freshly plugged-in monitor). `None`: record from the first frame.
+    pub wait_for_content_until: Option<Instant>,
+}
+
+impl RecordOptions {
+    pub fn new(output: impl Into<PathBuf>) -> Self {
+        Self { output: output.into(), encode: EncodeOptions::default(), fps: FPS, wait_for_content_until: None }
+    }
+}
+
+type SharedPaths = Arc<Mutex<Vec<PathBuf>>>;
+
+/// A running recording.
+///
+/// ```no_run
+/// use vcrrr::{record::{RecordOptions, Recording}, Device};
+///
+/// let control = Device::open(true)?;
+/// control.connect()?;                  // plug the monitor in
+/// // ... wait until control.info()?.width > 0 (the compositor shows it)
+/// let reader = Device::open(false)?;   // before START: starts at frame 1
+/// control.start()?;
+/// let rec = Recording::spawn(reader, RecordOptions::new("/tmp/clip.mp4"))?;
+/// std::thread::sleep(std::time::Duration::from_secs(5));
+/// control.stop()?;                     // the recorder drains and finishes
+/// let (summary, error) = rec.join();
+/// # Ok::<(), vcrrr::Error>(())
+/// ```
 pub struct Recording {
     thread: Option<JoinHandle<Result<()>>>,
-    pub stats: Arc<Stats>,
-    pub files: SharedPaths,
-    pub base_path: PathBuf,
+    stats: Arc<Stats>,
+    files: SharedPaths,
+    output: PathBuf,
 }
 
 impl Recording {
-    /// Maps the ring and starts the reader thread on `reader`. Open
-    /// `reader` before the START ioctl (so it starts at the recording's
-    /// first frame) but call this only after START succeeded: START
-    /// allocates the ring, and before it ACQUIRE_FRAME reports end of
-    /// stream.
-    ///
-    /// With `wait_for_content_until`, leading all-black frames are dropped
-    /// until the first frame with content or that deadline, whichever comes
-    /// first: the recording then starts there.
-    pub fn spawn(
-        reader: Device,
-        opts: EncodeOptions,
-        fps: u32,
-        base_path: PathBuf,
-        wait_for_content_until: Option<Instant>,
-    ) -> Result<Self> {
-        let ring = reader.map_ring()?;
+    /// Maps the ring and starts the recorder thread on `reader`. Open
+    /// `reader` before START (so it starts at the recording's first frame)
+    /// but call this only after START succeeded: START allocates the ring.
+    /// The thread ends when the device reports end of stream (after STOP,
+    /// or when the monitor is unplugged).
+    pub fn spawn(reader: Device, opts: RecordOptions) -> Result<Self> {
+        let reader = RingReader::new(reader)?;
         let stats = Arc::new(Stats::default());
-        stats.waiting_for_content.store(wait_for_content_until.is_some(), Ordering::Relaxed);
+        stats.waiting_for_content.store(opts.wait_for_content_until.is_some(), Ordering::Relaxed);
         let files: SharedPaths = Default::default();
-        let (st, fl, bp) = (stats.clone(), files.clone(), base_path.clone());
+        let output = opts.output.clone();
+        let (st, fl) = (stats.clone(), files.clone());
         let thread = std::thread::Builder::new()
             .name("vcrrr-recorder".into())
-            .spawn(move || run(reader, ring, opts, fps, &bp, &st, &fl, wait_for_content_until))
-            .context("starting recorder thread")?;
-        Ok(Self { thread: Some(thread), stats, files, base_path })
+            .spawn(move || run(reader, opts, &st, &fl))?;
+        Ok(Self { thread: Some(thread), stats, files, output })
+    }
+
+    /// Live counters.
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    /// The first output file (created when the first frame is written).
+    pub fn output(&self) -> &Path {
+        &self.output
+    }
+
+    /// Files written so far.
+    pub fn files(&self) -> Vec<PathBuf> {
+        self.files.lock().unwrap().clone()
     }
 
     /// True if the thread has ended on its own (an error, e.g. ffmpeg died,
@@ -143,11 +192,11 @@ impl Recording {
     /// Waits for the thread, which ends once the device reports EOF (after
     /// STOP, or when the monitor is unplugged). What was written is in the
     /// summary even when the thread failed.
-    pub fn join(mut self) -> (Summary, Option<anyhow::Error>) {
+    pub fn join(mut self) -> (Summary, Option<Error>) {
         let result = self
             .thread
             .take()
-            .map(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("recorder thread panicked"))))
+            .map(|t| t.join().unwrap_or_else(|_| Err(Error::Other("recorder thread panicked".into()))))
             .unwrap_or(Ok(()));
         let summary = Summary {
             files: self.files.lock().unwrap().clone(),
@@ -158,30 +207,21 @@ impl Recording {
     }
 }
 
-/// Frames come straight out of the kernel's ring through the mapping
-/// (ACQUIRE_FRAME pins the slot; the next ACQUIRE_FRAME releases it), so
+/// Frames come straight out of the kernel's ring (see [`RingReader`]), so
 /// each frame is copied once, into ffmpeg's pipe. A gap is filled by
 /// repeating the frame that follows it: the one before is no longer pinned
 /// and may already be overwritten. At 1/30 s per frame the difference is
 /// not visible, and the duration stays right.
-#[allow(clippy::too_many_arguments)]
-fn run(
-    dev: Device,
-    ring: RingMap,
-    opts: EncodeOptions,
-    fps: u32,
-    base: &Path,
-    stats: &Stats,
-    files: &SharedPaths,
-    mut wait_until: Option<Instant>,
-) -> Result<()> {
+fn run(mut reader: RingReader, opts: RecordOptions, stats: &Stats, files: &SharedPaths) -> Result<()> {
+    let fps = opts.fps;
+    let mut wait_until = opts.wait_for_content_until;
     let mut enc: Option<Encoder> = None;
     let mut timeline = Timeline::new(fps);
 
     let result = (|| -> Result<()> {
-        while let Some(r) = dev.acquire_frame()? {
-            let hdr = r.hdr;
-            let px = ring.pixels(&r)?;
+        while let Some(frame) = reader.next_frame()? {
+            let hdr = frame.header;
+            let px = frame.pixels;
 
             if let Some(deadline) = wait_until {
                 if Instant::now() < deadline && is_black(px, hdr.width, hdr.height, hdr.stride) {
@@ -203,8 +243,8 @@ fn run(
                     e.finish()?;
                 }
                 let index = files.lock().unwrap().len();
-                let path = segment_path(base, index);
-                enc = Some(Encoder::spawn(&opts, hdr.width, hdr.height, fps, path.clone())?);
+                let path = segment_path(&opts.output, index);
+                enc = Some(Encoder::spawn(&opts.encode, hdr.width, hdr.height, fps, path.clone())?);
                 files.lock().unwrap().push(path);
                 timeline = Timeline::new(fps);
             }

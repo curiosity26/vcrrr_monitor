@@ -1,12 +1,13 @@
-//! Live encoding: raw XRGB8888 frames piped into an ffmpeg child process.
+//! Live encoding: raw XRGB8888 frames piped into an `ffmpeg` child process.
+//!
+//! Needs `ffmpeg` with libx264 on `PATH`.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use anyhow::{bail, Context, Result};
+use crate::error::{Error, Result};
 
 /// Size asked for the pipe into ffmpeg.
 const PIPE_BYTES: i32 = 1 << 20;
@@ -107,7 +108,7 @@ impl Encoder {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .context("starting ffmpeg (is it installed?)")?;
+            .map_err(|e| Error::Encoder(format!("starting ffmpeg (is it installed?): {e}")))?;
         let stdin = child.stdin.take();
         if let Some(pipe) = &stdin {
             // A 33 MB frame through the default 64 KiB pipe is ~500
@@ -117,7 +118,7 @@ impl Encoder {
                 log::debug!("F_SETPIPE_SZ: {e}");
             }
         }
-        let mut err = child.stderr.take().context("ffmpeg stderr")?;
+        let mut err = child.stderr.take().ok_or_else(|| Error::Encoder("no stderr pipe".into()))?;
         // Drain stderr so ffmpeg never blocks on it; keep the tail for errors.
         let stderr = std::thread::spawn(move || {
             let mut s = String::new();
@@ -131,10 +132,10 @@ impl Encoder {
     }
 
     pub fn write_frame(&mut self, pixels: &[u8]) -> Result<()> {
-        let stdin = self.stdin.as_mut().context("encoder already finished")?;
+        let stdin = self.stdin.as_mut().ok_or_else(|| Error::Encoder("encoder already finished".into()))?;
         if let Err(e) = stdin.write_all(pixels) {
             let tail = self.collect_stderr();
-            bail!("ffmpeg stopped accepting frames ({e}): {tail}");
+            return Err(Error::Encoder(format!("stopped accepting frames ({e}): {}", tail.trim())));
         }
         Ok(())
     }
@@ -149,10 +150,10 @@ impl Encoder {
     /// Ends the stream and waits for ffmpeg to finalize the file.
     pub fn finish(mut self) -> Result<PathBuf> {
         self.stdin = None;
-        let status = self.child.wait().context("waiting for ffmpeg")?;
+        let status = self.child.wait()?;
         let tail = self.stderr.take().and_then(|h| h.join().ok()).unwrap_or_default();
         if !status.success() {
-            bail!("ffmpeg failed ({status}): {}", tail.trim());
+            return Err(Error::Encoder(format!("failed ({status}): {}", tail.trim())));
         }
         Ok(std::mem::take(&mut self.path))
     }
@@ -165,9 +166,6 @@ impl Drop for Encoder {
         }
     }
 }
-
-/// Shared so the recorder thread and status queries see the same segment.
-pub type SharedPaths = Arc<Mutex<Vec<PathBuf>>>;
 
 /// Path of segment `index` (0-based): `base` itself, then `stem-2.ext`, ...
 pub fn segment_path(base: &Path, index: usize) -> PathBuf {

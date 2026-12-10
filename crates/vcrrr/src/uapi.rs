@@ -1,9 +1,14 @@
-//! Mirror of driver/vcrrr_ioctl.h. Keep in step with the kernel header: the
-//! size assertions below catch layout drift at compile time.
+//! The kernel ABI: a mirror of `driver/vcrrr_ioctl.h` (structs, constants,
+//! raw ioctls). Keep in step with the kernel header: the size assertions
+//! below catch layout drift at compile time. Most programs want
+//! [`Device`](crate::Device) instead of the raw ioctls.
 
 use std::mem::size_of;
 
 pub const DEVICE_PATH: &str = "/dev/vcrrr_monitor";
+
+/// Capture rate (VCMIRROR_FPS).
+pub const FPS: u32 = 30;
 
 pub const FRAME_MAGIC: u32 = 0x5643_4D52;
 pub const FRAME_HEADER_SIZE: usize = 40;

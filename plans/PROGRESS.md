@@ -340,3 +340,20 @@ Also: `prlctl exec` round-trips are expensive. Batch queries into single shell i
   1728x972@59.960 before, during and after; the recording is 1728x972 and
   shows the main desktop.
 
+---
+
+## 2026-12-10 — Library + CLI split
+
+- The Rust code is a workspace: `crates/vcrrr` (library) and
+  `crates/vcrrr-daemon` (service + CLI using it). Files moved with git mv.
+- Library API: `Device` (typed ops), `RingReader`/`Frame` (frames borrow the
+  reader, so the compiler now enforces "do not use a frame after the next
+  acquire", which was a comment before), `record::Recording` with
+  `RecordOptions`, `encode`, `client` (Monitor1Proxy + StartOptions
+  builder), `mirror`, `uapi`. Typed `vcrrr::Error` (thiserror) with
+  `errno()` instead of anyhow; the daemon keeps anyhow. `client` feature
+  (default) gates zbus/tokio.
+- Examples: `grab_frame` (device, saves a PPM), `record_dbus` (service).
+- Checks: clippy -D warnings with and without `client`, 17 + 4 unit tests,
+  3 compiled doc examples, `cargo doc` with -D warnings (also in CI).
+

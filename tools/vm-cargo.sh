@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build, lint and test the Rust daemon (daemon/) on the Parallels VM, as the
+# Build, lint and test the Rust workspace (crates/) on the Parallels VM, as the
 # desktop user, with that user's rustup toolchain (~/.cargo/bin). The macOS
 # host has no Linux linker, so all Rust building happens on the VM.
 #
 # Usage: tools/vm-cargo.sh [install]
-#   Syncs daemon/ to $VCRRR_VM_DAEMON_DIR, runs `cargo clippy -D warnings`,
+#   Syncs the workspace to $VCRRR_VM_DAEMON_DIR, runs `cargo clippy -D warnings`,
 #   `cargo test` and `cargo build --release`, and copies Cargo.lock back to
 #   the host. With "install": also installs the binary to ~/.local/bin and
 #   the D-Bus activation file to ~/.local/share/dbus-1/services.
@@ -38,16 +38,17 @@ script() {
 	# The user's script, run through runuser below.
 	{
 		printf 'set -e\nrm -rf %s\nmkdir -p %s\ncd %s\n' "$(sq "$dir")" "$(sq "$dir")" "$(sq "$dir")"
-		(cd "$root/daemon" && git ls-files --cached --others --exclude-standard) | while read -r f; do
-			send_file "$root/daemon/$f" "$f"
+		(cd "$root" && git ls-files --cached --others --exclude-standard -- Cargo.toml Cargo.lock crates) | while read -r f; do
+			[ -f "$root/$f" ] && send_file "$root/$f" "$f"
 		done
 		cat <<'SH'
 export PATH="$HOME/.cargo/bin:$PATH"
 # Keep build artifacts on disk (/tmp is a small tmpfs) and across runs.
 export CARGO_TARGET_DIR="$HOME/.cache/vcrrr-daemon-target"
 rc=0
-cargo clippy --all-targets -- -D warnings 2>&1 || rc=$?
-[ $rc -eq 0 ] && { cargo test 2>&1 || rc=$?; }
+cargo clippy --workspace --all-targets -- -D warnings 2>&1 || rc=$?
+[ $rc -eq 0 ] && { cargo clippy -p vcrrr --no-default-features --all-targets -- -D warnings 2>&1 || rc=$?; }
+[ $rc -eq 0 ] && { cargo test --workspace 2>&1 || rc=$?; }
 [ $rc -eq 0 ] && { cargo build --release 2>&1 || rc=$?; }
 SH
 		if [ "$install" = install ]; then
@@ -55,9 +56,9 @@ SH
 if [ $rc -eq 0 ]; then
 	mkdir -p "$HOME/.local/bin" "$HOME/.local/share/dbus-1/services" "$HOME/.local/share/systemd/user"
 	install -m 755 "$CARGO_TARGET_DIR/release/vcrrr-daemon" "$HOME/.local/bin/vcrrr-daemon"
-	sed "s|@BINDIR@|$HOME/.local/bin|" data/org.vcrrr.Monitor1.service.in \
+	sed "s|@BINDIR@|$HOME/.local/bin|" crates/vcrrr-daemon/data/org.vcrrr.Monitor1.service.in \
 		> "$HOME/.local/share/dbus-1/services/org.vcrrr.Monitor1.service"
-	sed "s|@BINDIR@|$HOME/.local/bin|" data/vcrrr-daemon.service.in \
+	sed "s|@BINDIR@|$HOME/.local/bin|" crates/vcrrr-daemon/data/vcrrr-daemon.service.in \
 		> "$HOME/.local/share/systemd/user/vcrrr-daemon.service"
 	echo "vm-cargo: installed $HOME/.local/bin/vcrrr-daemon, the D-Bus service file and the systemd user unit"
 	# Reload the user manager if it is running (it is while logged in).
@@ -100,7 +101,7 @@ done
 [ -n "$out" ] || { echo "vm-cargo: did not complete after 3 attempts" >&2; exit 2; }
 
 lock=$(printf '%s\n' "$out" | sed -n '/^VCRRR_LOCK_BEGIN$/,/^VCRRR_LOCK_END$/p' | sed '1d;$d')
-if [ -n "$lock" ]; then printf '%s' "$lock" | base64 -d >"$root/daemon/Cargo.lock"; fi
+if [ -n "$lock" ]; then printf '%s' "$lock" | base64 -d >"$root/Cargo.lock"; fi
 printf '%s\n' "$out" | sed '/^VCRRR_LOCK_BEGIN$/,/^VCRRR_LOCK_END$/d' | grep -v "^$sentinel rc="
 rc=$(printf '%s\n' "$out" | sed -n "s/^$sentinel rc=//p" | tail -n 1)
 exit "${rc:-1}"

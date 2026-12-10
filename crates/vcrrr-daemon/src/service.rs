@@ -14,7 +14,7 @@
 //! However a recording ends, RecordingStopped is emitted.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,13 +28,11 @@ use zbus::names::BusName;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Value};
 
-use crate::device::Device;
-use crate::encoder::EncodeOptions;
-use crate::recorder::Recording;
-use crate::uapi::DEVICE_PATH;
-
-pub const BUS_NAME: &str = "org.vcrrr.Monitor1";
-pub const OBJECT_PATH: &str = "/org/vcrrr/Monitor1";
+use vcrrr::client::{BUS_NAME, OBJECT_PATH};
+use vcrrr::encode::EncodeOptions;
+use vcrrr::record::{RecordOptions, Recording};
+use vcrrr::uapi::DEVICE_PATH;
+use vcrrr::{validate_resolution, Device};
 pub const IDLE_EXIT: Duration = Duration::from_secs(10);
 /// How long StartRecording waits for the compositor to show something.
 const SCANOUT_WAIT: Duration = Duration::from_secs(10);
@@ -102,8 +100,8 @@ fn failed(e: impl std::fmt::Display) -> fdo::Error {
     fdo::Error::Failed(e.to_string())
 }
 
-fn err_chain(e: anyhow::Error) -> fdo::Error {
-    fdo::Error::Failed(format!("{e:#}"))
+fn err_chain(e: impl Into<anyhow::Error>) -> fdo::Error {
+    fdo::Error::Failed(format!("{:#}", e.into()))
 }
 
 fn sender(hdr: &Header<'_>) -> fdo::Result<String> {
@@ -158,20 +156,6 @@ pub fn parse_options(opts: &HashMap<String, OwnedValue>) -> Result<StartOptions>
         }
     }
     Ok(o)
-}
-
-/// The kernel's SET_MODE limits (it re-checks them).
-pub fn validate_resolution(width: u32, height: u32) -> Result<()> {
-    if width == 0 && height == 0 {
-        return Ok(());
-    }
-    anyhow::ensure!(
-        (320..=7680).contains(&width)
-            && (240..=4320).contains(&height)
-            && u64::from(width) * u64::from(height) <= 3840 * 2160,
-        "unsupported resolution {width}x{height}: width 320-7680, height 240-4320, at most 3840x2160 pixels"
-    );
-    Ok(())
 }
 
 /// Until when a new recording drops leading black frames: the compositor
@@ -267,10 +251,10 @@ impl Monitor {
             paused: st.paused,
             clients: st.clients.values().sum(),
             resolution,
-            output_file: rec.map(|r| r.base_path.to_string_lossy().into_owned()).unwrap_or_default(),
-            frames_written: rec.map_or(0, |r| r.stats.frames_written.load(Ordering::Relaxed)),
-            frames_repeated: rec.map_or(0, |r| r.stats.frames_repeated.load(Ordering::Relaxed)),
-            waiting_for_content: rec.is_some_and(|r| r.stats.waiting_for_content.load(Ordering::Relaxed)),
+            output_file: rec.map(|r| r.output().to_string_lossy().into_owned()).unwrap_or_default(),
+            frames_written: rec.map_or(0, |r| r.stats().frames_written.load(Ordering::Relaxed)),
+            frames_repeated: rec.map_or(0, |r| r.stats().frames_repeated.load(Ordering::Relaxed)),
+            waiting_for_content: rec.is_some_and(|r| r.stats().waiting_for_content.load(Ordering::Relaxed)),
             requested_resolution: st.requested.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default(),
         }
     }
@@ -343,7 +327,7 @@ async fn stop_recording(st: &mut State) -> Option<Stopped> {
         Ok((s, e)) => (Some(s), e.map(|e| format!("{e:#}"))),
         Err(e) => (None, Some(format!("recorder join: {e}"))),
     };
-    let summary = summary.unwrap_or(crate::recorder::Summary { files: vec![], frames_written: 0, frames_repeated: 0 });
+    let summary = summary.unwrap_or_default();
     let stopped = Stopped {
         files: summary.files.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
         frames: summary.frames_written,
@@ -367,7 +351,7 @@ impl Monitor {
         let client = sender(&hdr)?;
         let mut st = self.state.lock().await;
         if st.device.is_none() {
-            let dev = Device::open(&self.device_path, true).map_err(err_chain)?;
+            let dev = Device::open_path(&self.device_path, true).map_err(err_chain)?;
             // Before CONNECT, so the monitor appears at that size.
             if let Some((w, h)) = st.requested {
                 dev.set_mode(w, h).map_err(err_chain)?;
@@ -425,12 +409,13 @@ impl Monitor {
         };
 
         // Reader first, so it starts at this recording's first frame; its
-        // thread only after START (before START, read() reports EOF).
-        let reader = Device::open(&self.device_path, false).map_err(err_chain)?;
+        // thread only after START (which allocates the ring it maps).
+        let reader = Device::open_path(&self.device_path, false).map_err(err_chain)?;
         let dev = st.device.as_ref().expect("checked");
         dev.start().map_err(err_chain)?;
         let wait_until = st.connected_at.and_then(|t| content_deadline(opts.wait_for_content, t));
-        let rec = match Recording::spawn(reader, enc, info.fps, path.clone(), wait_until) {
+        let rec_opts = RecordOptions { output: path.clone(), encode: enc, fps: info.fps, wait_for_content_until: wait_until };
+        let rec = match Recording::spawn(reader, rec_opts) {
             Ok(r) => r,
             Err(e) => {
                 let _ = dev.stop();
@@ -574,7 +559,7 @@ impl Monitor {
 pub async fn serve() -> Result<()> {
     let monitor = Monitor::new(PathBuf::from(DEVICE_PATH));
     // Fail early (and visibly in the journal) if the node is unusable.
-    Device::open(Path::new(DEVICE_PATH), false)?;
+    Device::open_path(DEVICE_PATH, false)?;
 
     let conn = zbus::connection::Builder::session()?
         .serve_at(OBJECT_PATH, monitor.clone())?
@@ -628,16 +613,6 @@ mod tests {
         assert_eq!(output_path("/x/clip", &lossless, t).unwrap(), PathBuf::from("/x/clip.mkv"));
         assert_eq!(output_path("/x/clip.mov", &lossless, t).unwrap(), PathBuf::from("/x/clip.mov"));
         assert!(output_path("rel.mp4", &lossless, t).is_err());
-    }
-
-    #[test]
-    fn resolution_limits() {
-        assert!(validate_resolution(0, 0).is_ok());
-        assert!(validate_resolution(1366, 768).is_ok());
-        assert!(validate_resolution(3840, 2160).is_ok());
-        assert!(validate_resolution(3840, 2161).is_err());
-        assert!(validate_resolution(100, 100).is_err());
-        assert!(validate_resolution(1920, 0).is_err());
     }
 
     #[test]

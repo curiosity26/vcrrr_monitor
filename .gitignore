@@ -9,7 +9,7 @@
 .tmp_versions/
 
 # Rust
-daemon/target/
+/target/
 **/*.rs.bk
 
 # Recordings (don't commit frames)

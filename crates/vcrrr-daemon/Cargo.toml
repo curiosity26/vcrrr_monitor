@@ -1,0 +1,19 @@
+[package]
+name = "vcrrr-daemon"
+description = "On-demand D-Bus service and CLI that records the vcrrr_monitor virtual display"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+vcrrr.workspace = true
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+env_logger = "0.11"
+futures-util = { version = "0.3", default-features = false }
+log.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "signal", "sync", "time"] }
+zbus.workspace = true

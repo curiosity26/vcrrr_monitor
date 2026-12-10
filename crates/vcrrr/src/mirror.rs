@@ -14,8 +14,13 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
 use zbus::zvariant::{OwnedValue, Value};
+
+use crate::error::{Error, Result};
+
+fn err(msg: impl Into<String>) -> Error {
+    Error::Other(msg.into())
+}
 
 /// (connector, vendor, product, serial)
 pub type MonitorSpec = (String, String, String, String);
@@ -76,16 +81,17 @@ fn monitor<'a>(state: &'a State, connector: &str) -> Option<&'a MonitorInfo> {
 /// The monitor to mirror: the first one of the primary logical monitor
 /// that is not ours, and its current (id, width, height).
 pub fn main_display(state: &State, ours: &str) -> Result<(String, String, u32, u32)> {
-    let primary = state.2.iter().find(|l| l.4).context("no primary logical monitor")?;
+    let primary = state.2.iter().find(|l| l.4).ok_or_else(|| err("no primary logical monitor"))?;
     for spec in &primary.5 {
         if spec.0 == ours {
             continue;
         }
-        let mon = monitor(state, &spec.0).with_context(|| format!("monitor {} not listed", spec.0))?;
-        let mode = current_mode(mon).with_context(|| format!("{} has no current mode", spec.0))?;
-        return Ok((spec.0.clone(), mode.0.clone(), u32::try_from(mode.1)?, u32::try_from(mode.2)?));
+        let mon = monitor(state, &spec.0).ok_or_else(|| err(format!("monitor {} not listed", spec.0)))?;
+        let mode = current_mode(mon).ok_or_else(|| err(format!("{} has no current mode", spec.0)))?;
+        let size = |v: i32| u32::try_from(v).map_err(|_| err(format!("bad mode size in {}", mode.0)));
+        return Ok((spec.0.clone(), mode.0.clone(), size(mode.1)?, size(mode.2)?));
     }
-    bail!("the primary logical monitor has no monitor besides {ours}")
+    Err(err(format!("the primary logical monitor has no monitor besides {ours}")))
 }
 
 /// The id of our monitor's mode of exactly width x height, if listed yet.
@@ -108,8 +114,8 @@ pub fn mirror_layout(state: &State, ours: &str, our_mode: &str) -> Result<Vec<Lo
             if spec.0 == ours {
                 continue;
             }
-            let mon = monitor(state, &spec.0).with_context(|| format!("monitor {} not listed", spec.0))?;
-            let mode = current_mode(mon).with_context(|| format!("{} has no current mode", spec.0))?;
+            let mon = monitor(state, &spec.0).ok_or_else(|| err(format!("monitor {} not listed", spec.0)))?;
+            let mode = current_mode(mon).ok_or_else(|| err(format!("{} has no current mode", spec.0)))?;
             monitors.push((spec.0.clone(), mode.0.clone()));
         }
         if l.4 {
@@ -120,14 +126,16 @@ pub fn mirror_layout(state: &State, ours: &str, our_mode: &str) -> Result<Vec<Lo
         }
         out.push(LogicalConfig { x: l.0, y: l.1, scale: l.2, transform: l.3, primary: l.4, monitors });
     }
-    anyhow::ensure!(out.iter().any(|l| l.primary), "no primary logical monitor");
+    if !out.iter().any(|l| l.primary) {
+        return Err(err("no primary logical monitor"));
+    }
     Ok(out)
 }
 
 /// Our connector's name as GNOME shows it ("Virtual-17"), from sysfs.
 pub fn our_connector() -> Result<String> {
     let base = std::path::Path::new("/sys/devices/platform/vcrrr_monitor/drm");
-    for card in std::fs::read_dir(base).with_context(|| format!("reading {}", base.display()))? {
+    for card in std::fs::read_dir(base)? {
         let card = card?;
         let card_name = card.file_name().to_string_lossy().into_owned();
         if !card_name.starts_with("card") {
@@ -140,9 +148,11 @@ pub fn our_connector() -> Result<String> {
             }
         }
     }
-    bail!("no vcrrr_monitor connector in {}", base.display())
+    Err(err(format!("no vcrrr_monitor connector in {}", base.display())))
 }
 
+/// What [`plan`] found: the display to mirror and its size.
+#[derive(Debug, Clone)]
 pub struct Plan {
     pub main: String,
     pub width: u32,
@@ -151,7 +161,7 @@ pub struct Plan {
 
 /// Reads the main display's size (step 1, before plugging in).
 pub async fn plan(conn: &zbus::Connection, ours: &str) -> Result<Plan> {
-    let dc = DisplayConfigProxy::new(conn).await.context("org.gnome.Mutter.DisplayConfig")?;
+    let dc = DisplayConfigProxy::new(conn).await?;
     let state = dc.get_current_state().await?;
     let (main, _, width, height) = main_display(&state, ours)?;
     Ok(Plan { main, width, height })
@@ -168,7 +178,7 @@ pub async fn apply(conn: &zbus::Connection, ours: &str, plan: &Plan) -> Result<(
             break (state, m);
         }
         if Instant::now() >= deadline {
-            bail!("{ours} did not offer {}x{} within 10 s", plan.width, plan.height);
+            return Err(err(format!("{ours} did not offer {}x{} within 10 s", plan.width, plan.height)));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
@@ -180,9 +190,7 @@ pub async fn apply(conn: &zbus::Connection, ours: &str, plan: &Plan) -> Result<(
             (l.x, l.y, l.scale, l.transform, l.primary, mons)
         })
         .collect();
-    dc.apply_monitors_config(state.0, METHOD_TEMPORARY, lms, HashMap::new())
-        .await
-        .context("ApplyMonitorsConfig")?;
+    dc.apply_monitors_config(state.0, METHOD_TEMPORARY, lms, HashMap::new()).await?;
     Ok(())
 }
 

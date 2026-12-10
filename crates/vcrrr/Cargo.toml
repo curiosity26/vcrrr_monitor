@@ -1,0 +1,29 @@
+[package]
+name = "vcrrr"
+description = "Library for the vcrrr_monitor virtual monitor: plug it in, read its frames zero-copy, record it, or drive the vcrrr-daemon D-Bus service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["drm", "screen-capture", "virtual-display", "linux", "recording"]
+categories = ["multimedia::video", "os::linux-apis"]
+
+[features]
+default = ["client"]
+# D-Bus client of vcrrr-daemon and GNOME mirroring (zbus on tokio).
+client = ["dep:zbus", "dep:tokio"]
+
+[dependencies]
+log.workspace = true
+nix.workspace = true
+thiserror = "2"
+tokio = { workspace = true, features = ["time"], optional = true }
+zbus = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "signal", "time"] }
+
+[[example]]
+name = "record_dbus"
+required-features = ["client"]

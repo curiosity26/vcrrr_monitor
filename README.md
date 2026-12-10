@@ -10,7 +10,8 @@ to userspace through `/dev/vcrrr_monitor`.
 
 `vcrrr-daemon` is the recorder: an on-demand D-Bus service (and CLI) that
 plugs the monitor in, records it to H.264 video live, and unplugs it again.
-Apps can drive it over D-Bus, or talk to the device directly.
+Apps can drive it over D-Bus, or use the `vcrrr` Rust library, which
+covers the device, in-process recording and the D-Bus client.
 
 ```sh
 vcrrr-daemon record -o ~/Videos/demo.mp4 --delay 5   # plug in, 5 s to arrange windows, record until Ctrl-C
@@ -43,7 +44,8 @@ headers, the daemon with cargo.
 
 ```sh
 make                         # module + daemon (or: make module / make daemon)
-make check                   # daemon unit tests + clippy (optional)
+make check                   # Rust unit tests + clippy (optional)
+make doc                     # API docs for the vcrrr library (target/doc/vcrrr)
 ```
 
 ### The kernel module
@@ -133,14 +135,39 @@ vcrrr-daemon watch                        # print status changes as they happen
 
 ## Using it from other programs
 
+- **Rust: the `vcrrr` crate** (`crates/vcrrr`). Three levels:
+  - `vcrrr::client`: the D-Bus client (typed proxy, option builder),
+    which works without access to the device node;
+  - `vcrrr::record` / `vcrrr::encode`: record in-process, the same
+    recorder the service runs;
+  - `vcrrr::Device` / `RingReader`: plug the monitor in and read raw
+    frames zero-copy.
+
+  Errors are a typed `vcrrr::Error` (`.errno()` for device errors). Add it
+  with `vcrrr = { git = "https://github.com/curiosity26/vcrrr_monitor" }`;
+  see `make doc` and `crates/vcrrr/examples/` (`grab_frame` saves one
+  frame, `record_dbus` records through the service). The `client` feature
+  (default) brings in zbus/tokio; without it the crate is synchronous.
 - **D-Bus** (any language): service `org.vcrrr.Monitor1` on the session bus.
   `Open`/`Close` hold the monitor, `SetResolution`, `StartRecording(a{sv})`,
   `Stop/Pause/ResumeRecording`, change-notifying properties, and a
   `RecordingStopped` signal. See [plans/API.md](plans/API.md).
-- **The device** (C, or anything with ioctl/mmap): `driver/vcrrr_ioctl.h` is
+- **The device from C** (or anything with ioctl/mmap): `driver/vcrrr_ioctl.h` is
   the UAPI. CONNECT plugs the monitor in, START captures, frames come from
   `read()` or zero-copy from an mmap'ed ring. See [plans/API.md](plans/API.md)
   and the test programs in `tests/`.
+
+## Repository layout
+
+```
+driver/                 kernel module (C), UAPI header driver/vcrrr_ioctl.h
+crates/vcrrr/           Rust library
+crates/vcrrr-daemon/    recorder: D-Bus service + CLI, built on the library
+udev/                   udev rule for /dev/vcrrr_monitor
+tests/                  C test programs for the device
+plans/                  API reference, architecture, progress log
+tools/                  development scripts (VM workflow, see AGENTS.md)
+```
 
 ## How it works
 

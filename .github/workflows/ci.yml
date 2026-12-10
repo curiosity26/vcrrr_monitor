@@ -39,7 +39,8 @@ jobs:
         run: |
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component clippy
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Daemon (clippy -D warnings, tests, release build)
+      - name: Rust (clippy -D warnings, tests, docs, release build)
         run: |
           make check
+          RUSTDOCFLAGS="-D warnings" make doc
           make daemon

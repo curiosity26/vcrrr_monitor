@@ -3,21 +3,15 @@
 //! `vcrrr-daemon serve` is the D-Bus service (started on demand by D-Bus
 //! activation); every other subcommand is a client of it.
 
-mod device;
-mod encoder;
-mod mirror;
-mod recorder;
 mod service;
-mod uapi;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
-use zbus::zvariant::Value;
+use vcrrr::client::{Monitor1Proxy, StartOptions};
 
 #[derive(Parser)]
 #[command(version, about = "Record the vcrrr_monitor virtual display")]
@@ -79,43 +73,6 @@ enum Cmd {
     Watch,
 }
 
-#[zbus::proxy(
-    interface = "org.vcrrr.Monitor1",
-    default_service = "org.vcrrr.Monitor1",
-    default_path = "/org/vcrrr/Monitor1"
-)]
-trait Monitor1 {
-    fn open(&self) -> zbus::Result<()>;
-    fn close(&self) -> zbus::Result<Vec<String>>;
-    fn start_recording(&self, options: HashMap<&str, Value<'_>>) -> zbus::Result<String>;
-    fn stop_recording(&self) -> zbus::Result<(Vec<String>, u64, u64)>;
-    fn pause_recording(&self) -> zbus::Result<()>;
-    fn resume_recording(&self) -> zbus::Result<()>;
-    fn set_resolution(&self, width: u32, height: u32) -> zbus::Result<()>;
-    #[zbus(signal)]
-    fn recording_stopped(&self, files: Vec<String>, frames: u64, repeated: u64, error: String) -> zbus::Result<()>;
-    #[zbus(property)]
-    fn connected(&self) -> zbus::Result<bool>;
-    #[zbus(property)]
-    fn recording(&self) -> zbus::Result<bool>;
-    #[zbus(property)]
-    fn paused(&self) -> zbus::Result<bool>;
-    #[zbus(property)]
-    fn clients(&self) -> zbus::Result<u32>;
-    #[zbus(property)]
-    fn resolution(&self) -> zbus::Result<String>;
-    #[zbus(property)]
-    fn output_file(&self) -> zbus::Result<String>;
-    #[zbus(property)]
-    fn frames_written(&self) -> zbus::Result<u64>;
-    #[zbus(property)]
-    fn frames_repeated(&self) -> zbus::Result<u64>;
-    #[zbus(property)]
-    fn waiting_for_content(&self) -> zbus::Result<bool>;
-    #[zbus(property)]
-    fn requested_resolution(&self) -> zbus::Result<String>;
-}
-
 async fn proxy() -> Result<(zbus::Connection, Monitor1Proxy<'static>)> {
     let conn = zbus::Connection::session().await.context("connecting to the session bus")?;
     // No property cache: commands read each value once, and `watch` uses
@@ -140,14 +97,12 @@ async fn record(
     delay: f64,
     no_wait: bool,
 ) -> Result<()> {
-    let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+    let mut opts = StartOptions::new().lossless(lossless).crf(crf).wait_for_content(!no_wait);
     if let Some(o) = output {
         let abs = std::path::absolute(&o).with_context(|| format!("resolving {}", o.display()))?;
-        opts.insert("output", Value::from(abs.to_string_lossy().into_owned()));
+        opts = opts.output(abs.to_string_lossy().into_owned());
     }
-    opts.insert("lossless", Value::from(lossless));
-    opts.insert("crf", Value::from(crf));
-    opts.insert("wait_for_content", Value::from(!no_wait));
+    let opts = opts.into_dict();
 
     // Subscribe before starting, so a quick failure is not missed.
     let mut stopped = p.receive_recording_stopped().await?;
@@ -194,7 +149,7 @@ async fn record(
 
 async fn info(p: &Monitor1Proxy<'_>) -> Result<()> {
     let res = p.resolution().await?;
-    println!("Device:     {}", uapi::DEVICE_PATH);
+    println!("Device:     {}", vcrrr::uapi::DEVICE_PATH);
     println!("Monitor:    {}", if p.connected().await? { "plugged in" } else { "unplugged" });
     println!("Showing:    {}", if res.is_empty() { "nothing" } else { &res });
     println!("Clients:    {}", p.clients().await?);
@@ -223,19 +178,19 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
     let (w, h) = s.split_once(['x', 'X']).ok_or("expected WIDTHxHEIGHT, e.g. 1366x768")?;
     let w = w.trim().parse().map_err(|_| format!("bad width in {s}"))?;
     let h = h.trim().parse().map_err(|_| format!("bad height in {s}"))?;
-    service::validate_resolution(w, h).map_err(|e| e.to_string())?;
+    vcrrr::validate_resolution(w, h).map_err(|e| e.to_string())?;
     Ok((w, h))
 }
 
 async fn mirror_cmd(conn: &zbus::Connection, p: &Monitor1Proxy<'_>) -> Result<()> {
-    let ours = mirror::our_connector()?;
-    let plan = mirror::plan(conn, &ours).await?;
+    let ours = vcrrr::mirror::our_connector()?;
+    let plan = vcrrr::mirror::plan(conn, &ours).await?;
     p.set_resolution(plan.width, plan.height).await?;
     p.open().await?;
-    let applied = mirror::apply(conn, &ours, &plan).await;
+    let applied = vcrrr::mirror::apply(conn, &ours, &plan).await;
     if let Err(e) = applied {
         let _ = p.close().await;
-        return Err(e);
+        return Err(e.into());
     }
     eprintln!(
         "mirroring {} ({}x{}) to {ours} (Ctrl-C to stop)",
@@ -252,13 +207,13 @@ async fn mirror_cmd(conn: &zbus::Connection, p: &Monitor1Proxy<'_>) -> Result<()
 /// Prints every PropertiesChanged and RecordingStopped from the service.
 async fn watch(conn: &zbus::Connection, p: &Monitor1Proxy<'_>) -> Result<()> {
     let props = zbus::fdo::PropertiesProxy::builder(conn)
-        .destination(service::BUS_NAME)?
-        .path(service::OBJECT_PATH)?
+        .destination(vcrrr::client::BUS_NAME)?
+        .path(vcrrr::client::OBJECT_PATH)?
         .build()
         .await?;
     let mut changes = props.receive_properties_changed().await?;
     let mut stopped = p.receive_recording_stopped().await?;
-    eprintln!("watching {} (Ctrl-C to stop)", service::BUS_NAME);
+    eprintln!("watching {} (Ctrl-C to stop)", vcrrr::client::BUS_NAME);
     loop {
         tokio::select! {
             Some(c) = changes.next() => {
