@@ -70,7 +70,13 @@ Creates a virtual 4K@30fps DRM display and captures framebuffer data via charact
 - rmmod returns EBUSY while gnome-shell/logind hold card0 open (refcnt > 0):
   that is not a driver fault. Unloading needs the session stopped or a reboot.
   With only the login screen up (no user session): `systemctl stop gdm`,
-  rmmod/insmod, `systemctl start gdm`
+  rmmod/insmod, `systemctl start gdm`. To end a logged-in session for a swap use
+  `loginctl terminate-user <user>` and wait until `user@<uid>.service` is
+  inactive, never just `terminate-session`: the user manager survives with
+  the old GNOME units stopping (~90 s) and every login meanwhile fails with
+  "Transaction for gnome-session@ubuntu.target/start is destructive" and
+  "Session never registered" (a login loop). Also note
+  `systemctl --machine=<user>@.host --user ...` starts a user manager
 - Mutter (50.1) never makes a monitor for a connector that is already
   connected when a card is hot-added: the device-add path reads connectors
   but does not reload the monitor manager, and later HOTPLUG events see no
@@ -151,8 +157,20 @@ tools/               Helper scripts (vm-build.sh, vm-clang-tidy.sh)
   frames (ffmpeg ~1 core), pause excluded from output, `kill -9` of the
   client finalizes the file and unplugs, idle exit after 10 s
 
+- Frame timing ✅: timestamp_ns is the capture tick on an exact 1/30 s grid
+  from START/RESUME, VCMIRROR_FRAME_DISCONT on a run's first frame; the
+  daemon's Timeline turns that into CFR, filling kernel-skipped and missed
+  ticks with repeats and not filling pauses
+- Daemon notifications ✅: PropertiesChanged for every property,
+  RecordingStopped(files, frames, repeated, error); `vcrrr-daemon watch`
+
+- GNOME shows black on a freshly plugged-in monitor for ~1-2 s (longer on
+  the first connect after login, while the 4K wallpaper loads): a recording
+  started at once begins black; `--delay` or a held `monitor` avoids it
+
 ## Next Steps
-1. Notify property changes (PropertiesChanged) instead of requiring polling
-2. Decide whether frames should be timed by kernel timestamps (VFR) rather
-   than repeat-to-fill CFR
-3. A systemd user unit as an alternative to plain D-Bus activation
+1. Optionally: StartRecording waits until the monitor shows non-black
+   content (or an option for it)
+2. A systemd user unit as an alternative to plain D-Bus activation
+3. Capture cost: the 4K copy runs once in the kernel and once more in
+   read(); an mmap'ed ring would save one 33 MB copy per frame

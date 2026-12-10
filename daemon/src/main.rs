@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use futures_util::StreamExt;
 use zbus::zvariant::Value;
 
 #[derive(Parser)]
@@ -58,6 +59,8 @@ enum Cmd {
     Stop,
     /// Show the service status.
     Info,
+    /// Print property changes and RecordingStopped signals until Ctrl-C.
+    Watch,
 }
 
 #[zbus::proxy(
@@ -72,6 +75,8 @@ trait Monitor1 {
     fn stop_recording(&self) -> zbus::Result<(Vec<String>, u64, u64)>;
     fn pause_recording(&self) -> zbus::Result<()>;
     fn resume_recording(&self) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn recording_stopped(&self, files: Vec<String>, frames: u64, repeated: u64, error: String) -> zbus::Result<()>;
     #[zbus(property)]
     fn connected(&self) -> zbus::Result<bool>;
     #[zbus(property)]
@@ -92,7 +97,8 @@ trait Monitor1 {
 
 async fn proxy() -> Result<(zbus::Connection, Monitor1Proxy<'static>)> {
     let conn = zbus::Connection::session().await.context("connecting to the session bus")?;
-    // Properties are not cached: the service does not emit change signals.
+    // No property cache: commands read each value once, and `watch` uses
+    // the PropertiesChanged signal directly.
     let p = Monitor1Proxy::builder(&conn)
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
@@ -120,6 +126,8 @@ async fn record(
     opts.insert("lossless", Value::from(lossless));
     opts.insert("crf", Value::from(crf));
 
+    // Subscribe before starting, so a quick failure is not missed.
+    let mut stopped = p.receive_recording_stopped().await?;
     p.open().await?;
     let result = async {
         if delay > 0.0 {
@@ -135,21 +143,16 @@ async fn record(
             }
             anyhow::Ok(())
         };
-        // Also return if someone else stopped it (`vcrrr-daemon stop`).
-        let stopped_elsewhere = async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                if !p.recording().await.unwrap_or(false) {
-                    break;
-                }
-            }
-        };
         tokio::select! {
             r = wait => r?,
             _ = tokio::signal::ctrl_c() => eprintln!(),
-            _ = stopped_elsewhere => {
-                eprintln!("recording was stopped");
-                return anyhow::Ok(Vec::new());
+            // Stopped by someone else (`vcrrr-daemon stop`) or failed.
+            sig = stopped.next() => {
+                let sig = sig.context("signal stream ended")?;
+                let a = sig.args()?;
+                anyhow::ensure!(a.error.is_empty(), "recording failed: {} (files: {:?})", a.error, a.files);
+                eprintln!("recording was stopped: {} frames ({} repeated)", a.frames, a.repeated);
+                return anyhow::Ok(a.files.clone());
             }
         }
         let (files, frames, repeated) = p.stop_recording().await?;
@@ -186,6 +189,37 @@ async fn info(p: &Monitor1Proxy<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Prints every PropertiesChanged and RecordingStopped from the service.
+async fn watch(conn: &zbus::Connection, p: &Monitor1Proxy<'_>) -> Result<()> {
+    let props = zbus::fdo::PropertiesProxy::builder(conn)
+        .destination(service::BUS_NAME)?
+        .path(service::OBJECT_PATH)?
+        .build()
+        .await?;
+    let mut changes = props.receive_properties_changed().await?;
+    let mut stopped = p.receive_recording_stopped().await?;
+    eprintln!("watching {} (Ctrl-C to stop)", service::BUS_NAME);
+    loop {
+        tokio::select! {
+            Some(c) = changes.next() => {
+                let a = c.args()?;
+                let mut kv: Vec<String> =
+                    a.changed_properties().iter().map(|(k, v)| format!("{k}={v}")).collect();
+                kv.sort();
+                println!("changed: {}", kv.join(" "));
+            }
+            Some(s) = stopped.next() => {
+                let a = s.args()?;
+                println!(
+                    "RecordingStopped: frames={} repeated={} error={:?} files={:?}",
+                    a.frames, a.repeated, a.error, a.files
+                );
+            }
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
@@ -197,7 +231,7 @@ async fn main() -> Result<()> {
         return service::serve().await;
     }
 
-    let (_conn, p) = proxy().await?;
+    let (conn, p) = proxy().await?;
     match cli.cmd {
         Cmd::Serve => unreachable!(),
         Cmd::Monitor => {
@@ -221,6 +255,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Info => info(&p).await?,
+        Cmd::Watch => watch(&conn, &p).await?,
     }
     Ok(())
 }

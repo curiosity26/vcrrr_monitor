@@ -7,6 +7,8 @@ pub const DEVICE_PATH: &str = "/dev/vcrrr_monitor";
 
 pub const FRAME_MAGIC: u32 = 0x5643_4D52;
 pub const FRAME_HEADER_SIZE: usize = 40;
+/// First frame after START or RESUME: the tick grid restarts here.
+pub const FRAME_DISCONT: u32 = 1 << 0;
 /// DRM_FORMAT_XRGB8888 ('XR24'): bytes B, G, R, X in memory (ffmpeg "bgr0").
 pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
 

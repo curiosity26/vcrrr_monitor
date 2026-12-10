@@ -6,6 +6,12 @@
 //! One recording at a time, controllable by any client. With no clients and
 //! no recording for IDLE_EXIT the process exits, which also unplugs the
 //! monitor: D-Bus activation starts it again on the next call.
+//!
+//! Change notification: every property emits PropertiesChanged. The serve
+//! loop publishes after each state change (methods signal `changed`) and
+//! once a second (frame counters, resolution, a recorder that ended on its
+//! own), emitting only values that differ from what it last published.
+//! However a recording ends, RecordingStopped is emitted.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,15 +21,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use zbus::fdo;
 use zbus::message::Header;
 use zbus::names::BusName;
+use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Value};
 
 use crate::device::Device;
 use crate::encoder::EncodeOptions;
-use crate::recorder::{Recording, Summary};
+use crate::recorder::Recording;
 use crate::uapi::DEVICE_PATH;
 
 pub const BUS_NAME: &str = "org.vcrrr.Monitor1";
@@ -31,6 +38,16 @@ pub const OBJECT_PATH: &str = "/org/vcrrr/Monitor1";
 pub const IDLE_EXIT: Duration = Duration::from_secs(10);
 /// How long StartRecording waits for the compositor to show something.
 const SCANOUT_WAIT: Duration = Duration::from_secs(10);
+
+/// A finished recording, as reported by RecordingStopped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stopped {
+    pub files: Vec<String>,
+    pub frames: u64,
+    pub repeated: u64,
+    /// "" if the recording ended cleanly.
+    pub error: String,
+}
 
 #[derive(Default)]
 struct State {
@@ -41,6 +58,8 @@ struct State {
     recording: Option<Recording>,
     paused: bool,
     last_busy: Option<Instant>,
+    /// RecordingStopped signals not yet emitted.
+    stopped: Vec<Stopped>,
 }
 
 impl State {
@@ -49,10 +68,25 @@ impl State {
     }
 }
 
+/// Every property's value, to publish only what changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub connected: bool,
+    pub recording: bool,
+    pub paused: bool,
+    pub clients: u32,
+    pub resolution: String,
+    pub output_file: String,
+    pub frames_written: u64,
+    pub frames_repeated: u64,
+}
+
 #[derive(Clone)]
 pub struct Monitor {
     state: Arc<Mutex<State>>,
     device_path: PathBuf,
+    /// Woken after a state change, so the serve loop publishes right away.
+    changed: Arc<Notify>,
 }
 
 fn failed(e: impl std::fmt::Display) -> fdo::Error {
@@ -106,33 +140,39 @@ pub fn parse_options(opts: &HashMap<String, OwnedValue>) -> Result<(String, Enco
 impl Monitor {
     pub fn new(device_path: PathBuf) -> Self {
         let state = State { last_busy: Some(Instant::now()), ..Default::default() };
-        Self { state: Arc::new(Mutex::new(state)), device_path }
+        Self { state: Arc::new(Mutex::new(state)), device_path, changed: Arc::new(Notify::new()) }
+    }
+
+    fn mark_changed(&self) {
+        self.changed.notify_one();
     }
 
     /// Drops one Open() of `client` (all of them when `all`); unplugs when
     /// nobody is left, stopping a recording first.
-    async fn release(&self, client: &str, all: bool) -> Result<Option<Summary>> {
+    async fn release(&self, client: &str, all: bool) -> Option<Stopped> {
         let mut st = self.state.lock().await;
         match st.clients.get_mut(client) {
-            None => return Ok(None),
+            None => return None,
             Some(n) if !all && *n > 1 => {
                 *n -= 1;
-                return Ok(None);
+                self.mark_changed();
+                return None;
             }
             Some(_) => {
                 st.clients.remove(client);
             }
         }
+        self.mark_changed();
         if !st.clients.is_empty() {
-            return Ok(None);
+            return None;
         }
-        let summary = stop_recording(&mut st).await?;
+        let stopped = stop_recording(&mut st).await;
         if let Some(dev) = st.device.take() {
             log::info!("last client gone: unplugging the monitor");
             let _ = dev.disconnect();
         }
         st.last_busy = Some(Instant::now());
-        Ok(summary)
+        stopped
     }
 
     /// Closes clients that leave the bus without calling Close().
@@ -147,49 +187,120 @@ impl Monitor {
             if let BusName::Unique(name) = args.name() {
                 if self.state.lock().await.clients.contains_key(name.as_str()) {
                     log::info!("client {name} left the bus");
-                    if let Err(e) = self.release(name.as_str(), true).await {
-                        log::warn!("releasing {name}: {e:#}");
-                    }
+                    self.release(name.as_str(), true).await;
                 }
             }
         }
         Ok(())
     }
 
-    /// True once the service has been idle for IDLE_EXIT.
-    pub async fn idle_expired(&self) -> bool {
-        let st = self.state.lock().await;
+    /// Once a second: finalizes a recording whose thread ended on its own
+    /// (e.g. ffmpeg exited) and reports whether the idle time is up.
+    pub async fn housekeeping(&self) -> bool {
+        let mut st = self.state.lock().await;
+        if st.recording.as_ref().is_some_and(Recording::is_finished) {
+            log::warn!("recorder ended on its own");
+            stop_recording(&mut st).await;
+            st.last_busy = Some(Instant::now());
+        }
         !st.busy() && st.last_busy.is_some_and(|t| t.elapsed() >= IDLE_EXIT)
+    }
+
+    pub async fn snapshot(&self) -> Snapshot {
+        let st = self.state.lock().await;
+        let resolution = match st.device.as_ref().and_then(|d| d.info().ok()) {
+            Some(i) if i.width > 0 => format!("{}x{}", i.width, i.height),
+            _ => String::new(),
+        };
+        let rec = st.recording.as_ref();
+        Snapshot {
+            connected: st.device.is_some(),
+            recording: rec.is_some(),
+            paused: st.paused,
+            clients: st.clients.values().sum(),
+            resolution,
+            output_file: rec.map(|r| r.base_path.to_string_lossy().into_owned()).unwrap_or_default(),
+            frames_written: rec.map_or(0, |r| r.stats.frames_written.load(Ordering::Relaxed)),
+            frames_repeated: rec.map_or(0, |r| r.stats.frames_repeated.load(Ordering::Relaxed)),
+        }
+    }
+
+    /// Emits RecordingStopped for finished recordings and PropertiesChanged
+    /// for every property that differs from `last`.
+    pub async fn publish(&self, em: &SignalEmitter<'_>, last: &mut Snapshot) -> zbus::Result<()> {
+        let stopped: Vec<Stopped> = std::mem::take(&mut self.state.lock().await.stopped);
+        let now = self.snapshot().await;
+        // Properties first: a client reacting to the signal sees Recording
+        // already false.
+        if now.connected != last.connected {
+            self.connected_changed(em).await?;
+        }
+        if now.recording != last.recording {
+            self.recording_changed(em).await?;
+        }
+        if now.paused != last.paused {
+            self.paused_changed(em).await?;
+        }
+        if now.clients != last.clients {
+            self.clients_changed(em).await?;
+        }
+        if now.resolution != last.resolution {
+            self.resolution_changed(em).await?;
+        }
+        if now.output_file != last.output_file {
+            self.output_file_changed(em).await?;
+        }
+        if now.frames_written != last.frames_written {
+            self.frames_written_changed(em).await?;
+        }
+        if now.frames_repeated != last.frames_repeated {
+            self.frames_repeated_changed(em).await?;
+        }
+        *last = now;
+        for s in stopped {
+            Self::recording_stopped(em, s.files, s.frames, s.repeated, s.error).await?;
+        }
+        Ok(())
     }
 
     /// On SIGTERM/SIGINT: finish the recording and unplug.
     pub async fn shutdown(&self) {
         let mut st = self.state.lock().await;
-        if let Err(e) = stop_recording(&mut st).await {
-            log::warn!("stopping recording at shutdown: {e:#}");
-        }
+        stop_recording(&mut st).await;
         if let Some(dev) = st.device.take() {
             let _ = dev.disconnect();
         }
     }
 }
 
-/// Stops the kernel capture and waits for the recorder to drain and the
-/// encoder to finalize.
-async fn stop_recording(st: &mut State) -> Result<Option<Summary>> {
-    let Some(rec) = st.recording.take() else { return Ok(None) };
+/// Stops the kernel capture, waits for the recorder to drain and the
+/// encoder to finalize, and queues RecordingStopped.
+async fn stop_recording(st: &mut State) -> Option<Stopped> {
+    let rec = st.recording.take()?;
     if let Some(dev) = &st.device {
         if let Err(e) = dev.stop() {
             log::warn!("STOP: {e:#}");
         }
     }
     st.paused = false;
-    let summary = tokio::task::spawn_blocking(move || rec.join()).await.context("recorder join")??;
-    log::info!(
-        "recording finished: {} frames ({} repeated) in {:?}",
-        summary.frames_written, summary.frames_repeated, summary.files
-    );
-    Ok(Some(summary))
+    let (summary, error) = match tokio::task::spawn_blocking(move || rec.join()).await {
+        Ok((s, e)) => (Some(s), e.map(|e| format!("{e:#}"))),
+        Err(e) => (None, Some(format!("recorder join: {e}"))),
+    };
+    let summary = summary.unwrap_or(crate::recorder::Summary { files: vec![], frames_written: 0, frames_repeated: 0 });
+    let stopped = Stopped {
+        files: summary.files.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+        frames: summary.frames_written,
+        repeated: summary.frames_repeated,
+        error: error.unwrap_or_default(),
+    };
+    if stopped.error.is_empty() {
+        log::info!("recording finished: {} frames ({} repeated) in {:?}", stopped.frames, stopped.repeated, stopped.files);
+    } else {
+        log::error!("recording failed after {} frames: {}", stopped.frames, stopped.error);
+    }
+    st.stopped.push(stopped.clone());
+    Some(stopped)
 }
 
 #[zbus::interface(name = "org.vcrrr.Monitor1")]
@@ -206,14 +317,14 @@ impl Monitor {
             st.device = Some(dev);
         }
         *st.clients.entry(client).or_default() += 1;
+        self.mark_changed();
         Ok(())
     }
 
     /// Releases one Open(). Returns the files of a recording this stopped.
     async fn close(&self, #[zbus(header)] hdr: Header<'_>) -> fdo::Result<Vec<String>> {
         let client = sender(&hdr)?;
-        let summary = self.release(&client, false).await.map_err(err_chain)?;
-        Ok(files_of(summary))
+        Ok(self.release(&client, false).await.map(|s| s.files).unwrap_or_default())
     }
 
     /// Starts recording what the monitor shows. Waits (up to 10 s) for the
@@ -263,21 +374,27 @@ impl Monitor {
         log::info!("recording {}x{} to {}", info.width, info.height, path.display());
         st.recording = Some(rec);
         st.paused = false;
+        self.mark_changed();
         Ok(path.to_string_lossy().into_owned())
     }
 
     /// Stops the recording and finalizes it. Returns its files (more than
     /// one if the resolution changed during the recording), the frames
-    /// written, and how many of those repeat a frame that was missed.
+    /// written, and how many of those repeat a frame that was missed. A
+    /// recorder error is returned as a D-Bus error (RecordingStopped still
+    /// carries the files).
     async fn stop_recording(&self) -> fdo::Result<(Vec<String>, u64, u64)> {
         let mut st = self.state.lock().await;
         if st.recording.is_none() {
             return Err(failed("not recording"));
         }
-        let summary = stop_recording(&mut st).await.map_err(err_chain)?;
+        let s = stop_recording(&mut st).await.unwrap_or_default();
         st.last_busy = Some(Instant::now());
-        let (written, repeated) = summary.as_ref().map_or((0, 0), |s| (s.frames_written, s.frames_repeated));
-        Ok((files_of(summary), written, repeated))
+        self.mark_changed();
+        if !s.error.is_empty() {
+            return Err(failed(format!("recording failed: {} (files: {:?})", s.error, s.files)));
+        }
+        Ok((s.files, s.frames, s.repeated))
     }
 
     async fn pause_recording(&self) -> fdo::Result<()> {
@@ -287,6 +404,7 @@ impl Monitor {
         }
         st.device.as_ref().expect("recording implies device").pause().map_err(err_chain)?;
         st.paused = true;
+        self.mark_changed();
         Ok(())
     }
 
@@ -297,65 +415,64 @@ impl Monitor {
         }
         st.device.as_ref().expect("paused implies device").resume().map_err(err_chain)?;
         st.paused = false;
+        self.mark_changed();
         Ok(())
     }
 
-    /// Properties are computed on read (no change signals): poll them.
-    #[zbus(property(emits_changed_signal = "false"))]
+    /// A recording ended: by StopRecording, by the last client leaving, or
+    /// on its own (`error` says why; "" when it ended cleanly).
+    #[zbus(signal)]
+    async fn recording_stopped(
+        emitter: &SignalEmitter<'_>,
+        files: Vec<String>,
+        frames: u64,
+        repeated: u64,
+        error: String,
+    ) -> zbus::Result<()>;
+
+    #[zbus(property)]
     async fn connected(&self) -> bool {
         self.state.lock().await.device.is_some()
     }
 
-    #[zbus(property(emits_changed_signal = "false"))]
+    #[zbus(property)]
     async fn recording(&self) -> bool {
         self.state.lock().await.recording.is_some()
     }
 
-    #[zbus(property(emits_changed_signal = "false"))]
+    #[zbus(property)]
     async fn paused(&self) -> bool {
         self.state.lock().await.paused
     }
 
-    #[zbus(property(emits_changed_signal = "false"))]
+    #[zbus(property)]
     async fn clients(&self) -> u32 {
         self.state.lock().await.clients.values().sum()
     }
 
     /// What the monitor currently shows, "WIDTHxHEIGHT", "" if nothing.
-    #[zbus(property(emits_changed_signal = "false"))]
+    #[zbus(property)]
     async fn resolution(&self) -> String {
-        let st = self.state.lock().await;
-        match st.device.as_ref().and_then(|d| d.info().ok()) {
-            Some(i) if i.width > 0 => format!("{}x{}", i.width, i.height),
-            _ => String::new(),
-        }
+        self.snapshot().await.resolution
     }
 
     /// Current recording's first file, "" when not recording.
-    #[zbus(property(emits_changed_signal = "false"))]
+    #[zbus(property)]
     async fn output_file(&self) -> String {
-        let st = self.state.lock().await;
-        st.recording.as_ref().map(|r| r.base_path.to_string_lossy().into_owned()).unwrap_or_default()
+        self.snapshot().await.output_file
     }
 
-    #[zbus(property(emits_changed_signal = "false"))]
+    /// Change signals at most once a second while recording.
+    #[zbus(property)]
     async fn frames_written(&self) -> u64 {
-        let st = self.state.lock().await;
-        st.recording.as_ref().map(|r| r.stats.frames_written.load(Ordering::Relaxed)).unwrap_or(0)
+        self.snapshot().await.frames_written
     }
 
-    /// Frames repeated in the output because they were missed (too slow).
-    #[zbus(property(emits_changed_signal = "false"))]
+    /// Frames repeated in the output for ticks that were missed.
+    #[zbus(property)]
     async fn frames_repeated(&self) -> u64 {
-        let st = self.state.lock().await;
-        st.recording.as_ref().map(|r| r.stats.frames_repeated.load(Ordering::Relaxed)).unwrap_or(0)
+        self.snapshot().await.frames_repeated
     }
-}
-
-fn files_of(summary: Option<Summary>) -> Vec<String> {
-    summary
-        .map(|s| s.files.iter().map(|p| p.to_string_lossy().into_owned()).collect())
-        .unwrap_or_default()
 }
 
 /// Runs the service until it has been idle for IDLE_EXIT or is signalled.
@@ -371,6 +488,8 @@ pub async fn serve() -> Result<()> {
         .await
         .context("claiming org.vcrrr.Monitor1 on the session bus")?;
     log::info!("serving {BUS_NAME}");
+    let emitter = SignalEmitter::new(&conn, OBJECT_PATH)?;
+    let mut published = Snapshot::default();
 
     let watcher = tokio::spawn(monitor.clone().watch_clients(conn.clone()));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -378,19 +497,24 @@ pub async fn serve() -> Result<()> {
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                if monitor.idle_expired().await {
+                if monitor.housekeeping().await {
                     log::info!("idle for {IDLE_EXIT:?}: exiting");
                     break;
                 }
             }
+            _ = monitor.changed.notified() => {}
             _ = term.recv() => { log::info!("SIGTERM"); break; }
             _ = tokio::signal::ctrl_c() => { log::info!("SIGINT"); break; }
+        }
+        if let Err(e) = monitor.publish(&emitter, &mut published).await {
+            log::warn!("publishing changes: {e}");
         }
     }
     // Release the name first so a new call activates a fresh instance
     // rather than reaching this one while it shuts down.
     let _ = conn.release_name(BUS_NAME).await;
     monitor.shutdown().await;
+    let _ = monitor.publish(&emitter, &mut published).await;
     watcher.abort();
     Ok(())
 }

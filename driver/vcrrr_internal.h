@@ -112,6 +112,10 @@ struct vcrrr_device {
 	 */
 	struct hrtimer capture_timer;
 	ktime_t capture_period;
+	/* Tick the next captured frame belongs to (ns, CLOCK_MONOTONIC). */
+	atomic64_t tick_ns;
+	/* Set at START/RESUME: the next frame gets VCMIRROR_FRAME_DISCONT. */
+	atomic_t discont;
 	struct workqueue_struct *capture_wq;
 	struct work_struct capture_work;
 

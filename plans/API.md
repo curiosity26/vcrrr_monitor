@@ -134,11 +134,30 @@ struct vcrrr_frame_header {
     __u32 height;         // frame height in pixels
     __u32 stride;         // bytes per row (currently always width * 4)
     __u64 seq;            // monotonically increasing sequence number
-    __u64 timestamp_ns;   // kernel timestamp (ktime_get_ns)
+    __u64 timestamp_ns;   // capture tick, CLOCK_MONOTONIC (see Frame timing)
     __u32 pixel_format;   // DRM fourcc code
-    __u32 flags;          // reserved, currently 0
+    __u32 flags;          // VCMIRROR_FRAME_DISCONT (bit 0)
 };
 ```
+
+##### Frame timing
+
+Capture ticks fall on an exact grid, `NSEC_PER_SEC / VCMIRROR_FPS` ns
+apart, starting at START or RESUME. `timestamp_ns` is the CLOCK_MONOTONIC
+time of the tick a frame was captured for, not when its copy finished, so
+within a run `(timestamp_ns - first) / period` is a whole number.
+
+- A tick that finds the previous copy still running produces no frame. That
+  shows as a timestamp gap of whole periods; `seq` stays consecutive, so
+  only timestamps reveal it.
+- Frames a slow reader missed show as gaps in both `seq` and timestamps.
+- `VCMIRROR_FRAME_DISCONT` marks the first frame of a run (after START or
+  RESUME): the grid restarts, and the time before it (a pause) is not part
+  of the recording.
+
+A consumer wanting constant frame rate places each frame at tick index
+`base + round((timestamp_ns - base_ts) / period)`, rebasing at DISCONT, and
+repeats the previous frame for missing indices (what the daemon does).
 
 ##### Poll Interface
 
@@ -176,18 +195,20 @@ no clients and no recording, which closes the device and so unplugs the
 monitor.
 
 Recordings are encoded live by an `ffmpeg` child process fed raw frames on
-stdin (raw 4K frames are ~1 GB/s: too much for disk). Frames the daemon
-missed (kernel ring overwrote them because the encoder was behind) are
-replaced by repeating the previous frame, so a recording's duration always
-matches wall-clock time minus pauses.
+stdin (raw 4K frames are ~1 GB/s: too much for disk). The output is
+constant 30 fps: each frame is placed on the kernel's tick grid (see Frame
+timing) and ticks without a frame (overwritten because the encoder was
+behind, or skipped by the kernel) are filled by repeating the previous
+frame, so a recording's duration matches wall-clock time minus pauses.
 
 | Mode | Codec / container | Colour |
 |------|-------------------|--------|
 | default | H.264 (x264 ultrafast) CRF 18, yuv420p, fragmented `.mp4` | converted to BT.709 limited range, all tags set |
 | `lossless` | H.264 RGB (libx264rgb) qp 0, `.mkv` | none: bit-exact RGB (`gbrp`) |
 
-Fragmented MP4 / MKV stay playable up to the last fragment if the daemon is
-killed mid-recording. A resolution change mid-recording starts a new file:
+A killed recording stays playable: MP4 is written in 1 s fragments with
+each packet flushed (ffmpeg SIGKILLed at 3.5 s left a playable 3.0 s file),
+MKV in clusters. A resolution change mid-recording starts a new file:
 `name.mp4`, `name-2.mp4`, ...
 
 ### D-Bus interface `org.vcrrr.Monitor1`
@@ -204,11 +225,20 @@ file: `daemon/data/org.vcrrr.Monitor1.service.in`.
 | `PauseRecording` / `ResumeRecording` | `() -> ()` | Paused time is not in the output. |
 
 One recording at a time; any client may control it. Errors are
-`org.freedesktop.DBus.Error.Failed` with a message.
+`org.freedesktop.DBus.Error.Failed` with a message. `StopRecording` returns
+an error if the recorder failed (the files are in the message and in
+`RecordingStopped`).
 
-Properties (read-only, no change signals: poll): `Connected` (b),
+Properties (read-only), all emitting `PropertiesChanged`: `Connected` (b),
 `Recording` (b), `Paused` (b), `Clients` (u), `Resolution` (s, `"3840x2160"`
 or `""`), `OutputFile` (s), `FramesWritten` (t), `FramesRepeated` (t).
+Changes are published right after each method and once a second otherwise,
+so the frame counters update at most once a second.
+
+Signal `RecordingStopped(as files, t frames, t repeated, s error)`: a
+recording ended, whether by `StopRecording`, by its last client leaving, or
+on its own (e.g. ffmpeg died); `error` is `""` when it ended cleanly. Sent
+after the properties already show `Recording=false`.
 
 ### CLI
 
@@ -219,6 +249,7 @@ vcrrr-daemon record [-o FILE] [--lossless] [--crf N] [--duration SECS] [--delay 
                                      # --delay: plug in, wait, then record
 vcrrr-daemon pause | resume | stop   # control the current recording
 vcrrr-daemon info                    # status
+vcrrr-daemon watch                   # print PropertiesChanged / RecordingStopped
 vcrrr-daemon serve                   # the service (D-Bus activation runs this)
 ```
 

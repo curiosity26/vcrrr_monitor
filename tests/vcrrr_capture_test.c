@@ -28,6 +28,8 @@
 #define DEV_PATH "/dev/vcrrr_monitor"
 #define DRM_FORMAT_XRGB8888 0x34325258u /* 'XR24' */
 #define RECORD_FRAMES 90                /* 3 s at 30 fps */
+/* Kernel tick period: NSEC_PER_SEC / VCMIRROR_FPS, integer ns. */
+#define TICK_NS (1000000000ull / VCMIRROR_FPS)
 
 static int failures;
 
@@ -131,7 +133,7 @@ int main(int argc, char **argv)
 	struct vcrrr_info info;
 	size_t bufsize;
 	uint8_t *buf;
-	int fd, fd2, i, bad = 0;
+	int fd, fd2, i, bad = 0, skipped_ticks = 0;
 	ssize_t n;
 	unsigned int waited;
 	uint64_t first_ts = 0, before_dropped;
@@ -176,9 +178,13 @@ int main(int argc, char **argv)
 		    h->magic != VCMIRROR_FRAME_MAGIC ||
 		    h->width != info.width || h->height != info.height ||
 		    h->stride != h->width * 4 ||
-		    h->pixel_format != DRM_FORMAT_XRGB8888 || h->flags != 0 ||
+		    h->pixel_format != DRM_FORMAT_XRGB8888 ||
+		    /* DISCONT exactly on the first frame of the recording */
+		    h->flags != (i == 0 ? VCMIRROR_FRAME_DISCONT : 0u) ||
 		    (i > 0 && (h->seq != prev.seq + 1 ||
-			       h->timestamp_ns <= prev.timestamp_ns))) {
+			       h->timestamp_ns <= prev.timestamp_ns ||
+			       /* ticks on an exact grid from START */
+			       (h->timestamp_ns - first_ts) % TICK_NS != 0))) {
 			if (bad++ < 3)
 				printf("     bad frame %d: n=%zd magic=%#x %ux%u stride=%u seq=%llu prev=%llu\n",
 				       i, n, h->magic, h->width, h->height,
@@ -187,10 +193,14 @@ int main(int argc, char **argv)
 		}
 		if (i == 0)
 			first_ts = h->timestamp_ns;
+		else if (h->timestamp_ns - prev.timestamp_ns > TICK_NS)
+			skipped_ticks += (int)((h->timestamp_ns - prev.timestamp_ns) / TICK_NS - 1);
 		prev = *h;
 	}
-	EXPECT(bad == 0, "%d frames: headers valid, seq consecutive (%d bad)",
+	EXPECT(bad == 0,
+	       "%d frames: headers valid, seq consecutive, DISCONT first, ticks on grid (%d bad)",
 	       RECORD_FRAMES, bad);
+	EXPECT(skipped_ticks <= 3, "%d tick(s) skipped by the kernel", skipped_ticks);
 	{
 		double fps = (RECORD_FRAMES - 1) * 1e9 /
 			     (double)(prev.timestamp_ns - first_ts);
@@ -235,6 +245,19 @@ int main(int argc, char **argv)
 	EXPECT(!wait_readable(fd2, 300), "no frame for 300 ms while paused");
 	EXPECT(ioctl(fd, VCMIRROR_IOC_RESUME) == 0, "RESUME");
 	EXPECT(wait_readable(fd2, 200), "frame within 200 ms of RESUME");
+	n = read(fd2, buf, bufsize);
+	EXPECT(n > 0 && (h->flags & VCMIRROR_FRAME_DISCONT),
+	       "first frame after RESUME has DISCONT (flags %#x)", h->flags);
+	{
+		uint64_t resume_ts = h->timestamp_ns;
+
+		n = read(fd2, buf, bufsize); /* non-blocking: may need to wait */
+		if (n < 0 && errno == EAGAIN && wait_readable(fd2, 200))
+			n = read(fd2, buf, bufsize);
+		EXPECT(n > 0 && !(h->flags & VCMIRROR_FRAME_DISCONT) &&
+		       (h->timestamp_ns - resume_ts) % TICK_NS == 0,
+		       "next frame: no DISCONT, on the new grid");
+	}
 
 	puts("== stop: remaining frames, then EOF");
 	EXPECT(ioctl(fd, VCMIRROR_IOC_STOP) == 0, "STOP");

@@ -40,10 +40,22 @@ struct vcrrr_frame_header {
 	__u32 height;         /* frame height in pixels */
 	__u32 stride;         /* bytes per row (may include padding) */
 	__u64 seq;            /* monotonically increasing sequence number */
-	__u64 timestamp_ns;   /* ktime_get_ns() at capture time */
+	__u64 timestamp_ns;   /* capture tick, CLOCK_MONOTONIC (see below) */
 	__u32 pixel_format;   /* DRM fourcc code (e.g. DRM_FORMAT_XRGB8888) */
-	__u32 flags;          /* reserved, currently 0 */
+	__u32 flags;          /* VCMIRROR_FRAME_* */
 };
+
+/*
+ * Frame timing. Capture ticks fall on an exact grid, 1/VCMIRROR_FPS apart,
+ * starting at START or RESUME; timestamp_ns is the CLOCK_MONOTONIC time of
+ * the tick a frame was captured for (not when the copy finished), so
+ * (timestamp_ns - first) / period is a whole number within a run. A tick
+ * that found the previous copy still running produces no frame: it shows as
+ * a gap of whole periods, which seq does not reveal. VCMIRROR_FRAME_DISCONT
+ * marks the first frame of a run (after START or RESUME): the grid restarts
+ * there, and the time before it (a pause) is not part of the recording.
+ */
+#define VCMIRROR_FRAME_DISCONT  (1u << 0)
 
 /**
  * struct vcrrr_info — device information returned by VCMIRROR_IOC_GET_INFO.

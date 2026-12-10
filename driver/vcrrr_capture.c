@@ -6,11 +6,13 @@
 
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/atomic.h>
 #include <linux/build_bug.h>
 #include <linux/dma-direction.h>
 #include <linux/fs.h>
 #include <linux/hrtimer.h>
 #include <linux/iosys-map.h>
+#include <linux/ktime.h>
 #include <linux/miscdevice.h>
 #include <linux/minmax.h>
 #include <linux/mutex.h>
@@ -150,10 +152,27 @@ static enum hrtimer_restart vcrrr_capture_tick(struct hrtimer *timer)
 	struct vcrrr_device *dev =
 		container_of(timer, struct vcrrr_device, capture_timer);
 
-	/* Already queued or running: this tick is skipped. */
+	/* The scheduled expiry, not "now": frames keep an exact grid. */
+	atomic64_set(&dev->tick_ns, ktime_to_ns(hrtimer_get_expires(timer)));
+	/* Already queued or running: this tick is skipped (a timestamp gap). */
 	queue_work(dev->capture_wq, &dev->capture_work);
 	hrtimer_forward_now(timer, dev->capture_period);
 	return HRTIMER_RESTART;
+}
+
+/*
+ * Caller holds dev->lock, timer and work stopped. Starts a run of ticks:
+ * a frame right away, then one per period on a grid anchored now.
+ */
+static void vcrrr_capture_begin(struct vcrrr_device *dev)
+{
+	ktime_t now = ktime_get();
+
+	atomic64_set(&dev->tick_ns, ktime_to_ns(now));
+	atomic_set(&dev->discont, 1);
+	queue_work(dev->capture_wq, &dev->capture_work);
+	hrtimer_start(&dev->capture_timer, ktime_add(now, dev->capture_period),
+		      HRTIMER_MODE_ABS);
 }
 
 /* Copies the visible source rectangle of fb into slot (rows packed). */
@@ -190,7 +209,10 @@ static void vcrrr_capture_work(struct work_struct *work)
 	struct drm_framebuffer *fb;
 	u32 x, y, width, height;
 	size_t frame_bytes;
-	u64 seq;
+	u64 seq, tick_ns;
+
+	/* The tick this run was queued for (or a later one, if it waited). */
+	tick_ns = (u64)atomic64_read(&dev->tick_ns);
 
 	spin_lock(&dev->scanout.lock);
 	fb = dev->scanout.fb;
@@ -232,9 +254,11 @@ static void vcrrr_capture_work(struct work_struct *work)
 			.height = height,
 			.stride = width * 4,
 			.seq = seq,
-			.timestamp_ns = ktime_get_ns(),
+			.timestamp_ns = tick_ns,
 			.pixel_format = DRM_FORMAT_XRGB8888,
-			.flags = 0,
+			/* Consumed only by a frame that is actually produced. */
+			.flags = atomic_xchg(&dev->discont, 0) ?
+				 VCMIRROR_FRAME_DISCONT : 0,
 		};
 		slot->seq = seq;
 	}
@@ -368,9 +392,7 @@ static int vcrrr_capture_start(struct vcrrr_device *dev)
 
 	dev->capturing = true;
 	dev->paused = false;
-	queue_work(dev->capture_wq, &dev->capture_work);
-	hrtimer_start(&dev->capture_timer, dev->capture_period,
-		      HRTIMER_MODE_REL);
+	vcrrr_capture_begin(dev);
 out:
 	mutex_unlock(&dev->lock);
 	return ret;
@@ -417,8 +439,7 @@ static int vcrrr_capture_resume(struct vcrrr_device *dev)
 		ret = -EINVAL;
 	} else {
 		dev->paused = false;
-		hrtimer_start(&dev->capture_timer, dev->capture_period,
-			      HRTIMER_MODE_REL);
+		vcrrr_capture_begin(dev);
 	}
 	mutex_unlock(&dev->lock);
 	return ret;
@@ -665,7 +686,7 @@ int vcrrr_capture_init(struct vcrrr_device *dev)
 		init_rwsem(&dev->ring.slots[i].sem);
 
 	hrtimer_setup(&dev->capture_timer, vcrrr_capture_tick, CLOCK_MONOTONIC,
-		      HRTIMER_MODE_REL);
+		      HRTIMER_MODE_ABS);
 	INIT_WORK(&dev->capture_work, vcrrr_capture_work);
 	dev->capture_wq = alloc_ordered_workqueue("vcrrr_capture", WQ_HIGHPRI);
 	if (!dev->capture_wq)

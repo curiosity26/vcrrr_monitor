@@ -71,9 +71,12 @@ pub fn ffmpeg_args(opts: &EncodeOptions, width: u32, height: u32, fps: u32, out:
                 "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
                 "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                 "-color_range", "tv",
-                // Fragmented: a killed recording is still playable up to the
-                // last fragment.
-                "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+                // Fragmented, a fragment every second whatever the keyframe
+                // interval (x264 puts one only every 250 frames), each
+                // packet flushed: a killed recording is still playable up
+                // to its last second.
+                "-movflags", "+empty_moov+default_base_moof",
+                "-frag_duration", "1000000", "-flush_packets", "1",
             ]
             .map(String::from),
         );
@@ -189,7 +192,8 @@ mod tests {
         assert!(s.contains("setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"));
         assert!(s.contains("-colorspace bt709"));
         assert!(s.contains("-crf 18"));
-        assert!(s.contains("frag_keyframe"));
+        assert!(s.contains("-frag_duration 1000000"));
+        assert!(s.contains("+empty_moov"));
         assert_eq!(a.last().unwrap(), "/o.mp4");
     }
 

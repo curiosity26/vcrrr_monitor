@@ -215,3 +215,39 @@ Also: `prlctl exec` round-trips are expensive. Batch queries into single shell i
 | Rust toolchain | rustup on the VM, as the desktop user | No Linux linker on the Mac; mirrors how the module is built. ~0.9 GB of disk with deps. |
 | Service lifetime | D-Bus activation, idle exit after 10 s | Apps just call the bus name; nothing runs (or stays plugged in) when unused. |
 
+---
+
+## 2026-12-10 — Tick timestamps and change notifications
+
+### What Happened
+
+- Kernel: frames are stamped with their capture tick (the hrtimer's
+  scheduled expiry, on an exact grid anchored at START/RESUME) instead of
+  copy-finish time, and the first frame of each run carries
+  VCMIRROR_FRAME_DISCONT.
+- Daemon: a Timeline places frames on that grid (replacing seq-gap
+  detection, which could not see ticks the kernel skipped and would have
+  counted a pause as missed frames); PropertiesChanged for every property;
+  RecordingStopped signal however a recording ends, including a recorder
+  that fails on its own (ffmpeg died), which was previously unnoticed until
+  Stop; `watch` subcommand; `record` waits on the signal instead of polling.
+- Found by testing: fragmented MP4 only flushed at keyframes (every 250
+  frames), so a recording killed in its first ~8 s was unreadable. Now 1 s
+  fragments with per-packet flush.
+
+- Verified after a module swap, in a fresh GNOME session: frames on the
+  exact grid, 30.00 fps, DISCONT on the first frame and after RESUME; a 4 s
+  recording with a 1 s pause gives 91 frames / 3.03 s with 0 repeats (the
+  old kernel filled the pause: 42 repeats); a 5 s recording right after
+  login had 2 repeats, ticks missed while GNOME was busy, which seq-based
+  detection could not have seen.
+- Ending the session with `loginctl terminate-session` for the swap left
+  the user manager stopping the old GNOME units for ~90 s; logins in that
+  window looped back to the greeter. Use `terminate-user` and wait.
+
+### Decisions Log Addendum
+
+| Decision | Choice | Rationale |
+|----------|--------|-----------|
+| Frame timing | Tick timestamps + DISCONT, output stays CFR | The source is a fixed 30 Hz grid, so VFR gains nothing; timestamps reveal kernel-skipped ticks that seq cannot, and DISCONT keeps pauses out. |
+| Counter notifications | Published at most once a second | FramesWritten changes 30×/s; per-frame PropertiesChanged would flood the bus. |

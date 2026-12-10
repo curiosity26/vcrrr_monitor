@@ -10,19 +10,52 @@ use anyhow::{Context, Result};
 
 use crate::device::Device;
 use crate::encoder::{segment_path, EncodeOptions, Encoder, SharedPaths};
-use crate::uapi::{FrameHeader, FRAME_HEADER_SIZE};
+use crate::uapi::{FrameHeader, FRAME_DISCONT, FRAME_HEADER_SIZE};
 
-/// A gap longer than this (10 s at 30 fps) is not padded with repeats.
+/// A gap longer than this (10 s at 30 fps) is not padded with repeats: the
+/// timeline restarts instead.
 pub const MAX_REPEAT: u64 = 300;
 
-/// How many times to repeat the previous frame before writing frame `seq`
-/// so that the output keeps one frame per capture tick. The kernel numbers
-/// frames consecutively; a gap means frames were overwritten before we read
-/// them (we, or ffmpeg behind us, were too slow).
-pub fn repeats_before(last_seq: Option<u64>, seq: u64) -> u64 {
-    match last_seq {
-        Some(last) if seq > last + 1 => (seq - last - 1).min(MAX_REPEAT),
-        _ => 0,
+/// Places frames on the capture tick grid (see VCMIRROR_FRAME_DISCONT in
+/// the kernel header) and says how many times to repeat the previous frame
+/// before each one, so the output has one frame per tick. Gaps come from
+/// frames the ring overwrote before we read them (we, or ffmpeg, were slow)
+/// and from ticks the kernel skipped (its copy was still running): both
+/// show as timestamps more than one period apart. A DISCONT frame (after
+/// START or RESUME) restarts the grid: paused time is not filled.
+pub struct Timeline {
+    period_ns: u64,
+    base_ts: u64,
+    base_index: u64,
+    last_index: Option<u64>,
+}
+
+impl Timeline {
+    pub fn new(fps: u32) -> Self {
+        Self { period_ns: 1_000_000_000 / u64::from(fps.max(1)), base_ts: 0, base_index: 0, last_index: None }
+    }
+
+    /// Repeats of the previous frame needed before this one.
+    pub fn place(&mut self, timestamp_ns: u64, flags: u32) -> u64 {
+        let next = self.last_index.map_or(0, |l| l + 1);
+        let restart = |t: &mut Self| {
+            t.base_ts = timestamp_ns;
+            t.base_index = next;
+            t.last_index = Some(next);
+            0
+        };
+        if self.last_index.is_none() || flags & FRAME_DISCONT != 0 || timestamp_ns < self.base_ts {
+            return restart(self);
+        }
+        let ticks = (timestamp_ns - self.base_ts + self.period_ns / 2) / self.period_ns;
+        let index = (self.base_index + ticks).max(next);
+        let repeats = index - next;
+        if repeats > MAX_REPEAT {
+            log::warn!("{repeats}-frame gap: restarting the timeline instead of filling it");
+            return restart(self);
+        }
+        self.last_index = Some(index);
+        repeats
     }
 }
 
@@ -63,9 +96,16 @@ impl Recording {
         Ok(Self { thread: Some(thread), stats, files, base_path })
     }
 
+    /// True if the thread has ended on its own (an error, e.g. ffmpeg died,
+    /// or EOF) rather than being stopped.
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+
     /// Waits for the thread, which ends once the device reports EOF (after
-    /// STOP, or when the monitor is unplugged).
-    pub fn join(mut self) -> Result<Summary> {
+    /// STOP, or when the monitor is unplugged). What was written is in the
+    /// summary even when the thread failed.
+    pub fn join(mut self) -> (Summary, Option<anyhow::Error>) {
         let result = self
             .thread
             .take()
@@ -76,7 +116,7 @@ impl Recording {
             frames_written: self.stats.frames_written.load(Ordering::Relaxed),
             frames_repeated: self.stats.frames_repeated.load(Ordering::Relaxed),
         };
-        result.map(|()| summary)
+        (summary, result.err())
     }
 }
 
@@ -93,6 +133,7 @@ fn run(
     let mut prev = vec![0u8; FRAME_HEADER_SIZE + max_frame];
     let mut prev_hdr: Option<FrameHeader> = None;
     let mut enc: Option<Encoder> = None;
+    let mut timeline = Timeline::new(fps);
 
     let result = (|| -> Result<()> {
         while let Some(hdr) = dev.read_frame(&mut cur)? {
@@ -108,13 +149,14 @@ fn run(
                 enc = Some(Encoder::spawn(&opts, hdr.width, hdr.height, fps, path.clone())?);
                 files.lock().unwrap().push(path);
                 prev_hdr = None;
+                timeline = Timeline::new(fps);
             }
             let e = enc.as_mut().expect("encoder exists");
 
+            let n = timeline.place(hdr.timestamp_ns, hdr.flags);
             if let Some(p) = prev_hdr {
-                let n = repeats_before(Some(p.seq), hdr.seq);
                 if n > 0 {
-                    log::debug!("frames {}..{} missed, repeating {n}", p.seq + 1, hdr.seq);
+                    log::debug!("{n} tick(s) missed before frame {}, repeating frame {}", hdr.seq, p.seq);
                 }
                 for _ in 0..n {
                     e.write_frame(&prev[FRAME_HEADER_SIZE..FRAME_HEADER_SIZE + p.pixel_bytes()])?;
@@ -142,12 +184,51 @@ fn run(
 mod tests {
     use super::*;
 
+    const P: u64 = 33_333_333; // 30 fps
+
     #[test]
-    fn repeats_fill_gaps_only() {
-        assert_eq!(repeats_before(None, 5), 0);
-        assert_eq!(repeats_before(Some(5), 6), 0);
-        assert_eq!(repeats_before(Some(5), 9), 3);
-        assert_eq!(repeats_before(Some(5), 5), 0);
-        assert_eq!(repeats_before(Some(1), 10_000), MAX_REPEAT);
+    fn consecutive_ticks_need_no_repeats() {
+        let mut t = Timeline::new(30);
+        assert_eq!(t.place(1_000, FRAME_DISCONT), 0);
+        for k in 1..100 {
+            assert_eq!(t.place(1_000 + k * P, 0), 0);
+        }
+    }
+
+    #[test]
+    fn gaps_are_filled_with_repeats() {
+        let mut t = Timeline::new(30);
+        t.place(0, FRAME_DISCONT);
+        t.place(P, 0);
+        // Ticks 2..=4 missing (overwritten, or skipped by the kernel).
+        assert_eq!(t.place(5 * P, 0), 3);
+        assert_eq!(t.place(6 * P, 0), 0);
+    }
+
+    #[test]
+    fn discont_restarts_without_filling_the_pause() {
+        let mut t = Timeline::new(30);
+        t.place(0, FRAME_DISCONT);
+        t.place(P, 0);
+        // Resumed 10 minutes later: no repeats, new grid from here.
+        let resume = 600_000_000_000 + 12_345;
+        assert_eq!(t.place(resume, FRAME_DISCONT), 0);
+        assert_eq!(t.place(resume + P, 0), 0);
+        assert_eq!(t.place(resume + 3 * P, 0), 1);
+    }
+
+    #[test]
+    fn huge_gap_restarts_and_never_goes_backwards() {
+        let mut t = Timeline::new(30);
+        t.place(0, FRAME_DISCONT);
+        assert_eq!(t.place((MAX_REPEAT + 10) * P, 0), 0);
+        assert_eq!(t.place((MAX_REPEAT + 11) * P, 0), 0);
+        // A timestamp before the grid base restarts rather than underflow.
+        assert_eq!(t.place(5, 0), 0);
+        // Same tick twice: placed after the last one, not before it.
+        let mut u = Timeline::new(30);
+        u.place(0, FRAME_DISCONT);
+        assert_eq!(u.place(0, 0), 0);
+        assert_eq!(u.place(2 * P, 0), 0);
     }
 }
